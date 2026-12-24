@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 \u2014 fw0.5.2 Remote+Face+CfgPass",
-  "version": "0.5.2",
+  "name": "Robot ESP32-S3 \u2014 fw0.6 Gait RollAnkle",
+  "version": "0.6.0",
   "new_install_prompt_erase": false,
   "builds": [
     {

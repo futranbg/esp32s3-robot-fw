@@ -41,6 +41,7 @@ int exprFlash = 0;
 const float STEP_DUR = 0.55f;
 const float AMP_US = 235.0f;
 const float LIFT_US = 150.0f;
+const float ROLL_AMP = 165.0f;  // bien do roll co chan (uS) — dồn trọng tâm ngang
 struct Gait {
   bool active = false;
   bool stopping = false;
@@ -129,13 +130,12 @@ void gaitUpdate(float dt) {
   float pL = gait.phase + PI;
   int hipRoff = (int)(ampR * sinf(pR));
   int hipLoffUs = (int)(ampL * sinf(pL));
-  float liftR = LIFT_US * max(0.0f, cosf(pR)) * (gait.amp / AMP_US);
-  float liftL = LIFT_US * max(0.0f, cosf(pL)) * (gait.amp / AMP_US);
-  if (gait.dir < 0) { liftR = LIFT_US * max(0.0f, -cosf(pR)) * (gait.amp / AMP_US); liftL = LIFT_US * max(0.0f, -cosf(pL)) * (gait.amp / AMP_US); }
   int usR = 1500 + hipRoff;
   int usL = 1500 - hipLoffUs;
-  int ankR = 1500 - hipRoff - (int)liftR;
-  int ankL = 1500 + hipLoffUs + (int)liftL;
+  // Co chan la truc ROLL (Otto-style): don trong tam sang chan tru, lech pha 90 do so voi hong
+  float rollScale = gait.amp / AMP_US;
+  int ankR = 1500 + (int)(ROLL_AMP * rollScale * sinf(pR - gait.dir * PI / 2.0f));
+  int ankL = 1500 - (int)(ROLL_AMP * rollScale * sinf(pL - gait.dir * PI / 2.0f));
   applyUs(0, usR); applyUs(1, usL); applyUs(2, ankR); applyUs(3, ankL);
 }
 void poseUpdate(float dt) {
@@ -345,8 +345,8 @@ void loop() {
     int hipOff = (int)(110.0f * sinf(ph));
     applyUs(0, 1500 + hipOff);
     applyUs(1, 1500 + hipOff);
-    applyUs(2, 1500 - hipOff);
-    applyUs(3, 1500 - hipOff);
+    applyUs(2, 1500);
+    applyUs(3, 1500);
   }
   if (now - lastOledMs >= 250) { lastOledMs = now; oledFace(); }
 }
