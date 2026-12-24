@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 \u2014 fw0.5 Remote+Face",
-  "version": "0.5.0",
+  "name": "Robot ESP32-S3 \u2014 fw0.5.2 Remote+Face+CfgPass",
+  "version": "0.5.2",
   "new_install_prompt_erase": false,
   "builds": [
     {
