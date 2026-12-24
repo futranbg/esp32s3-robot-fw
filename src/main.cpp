@@ -13,14 +13,14 @@
 #include <ArduinoJson.h>
 #include <WiFiClient.h>
 #include <HTTPClient.h>
-#include <driver/i2s.h>
+#include <ESP_I2S.h>
 
 const int servoPins[4] = {4, 5, 6, 7};
 const int PWM_FREQ = 50;
 const int PWM_RES = 14;
 const int MIN_US = 1000;
 const int MAX_US = 2000;
-const int BAT_PIN = 47;  // theo pinout.md (GPIO1/2/12 danh cho I2S mic INMP441)
+const int BAT_PIN = 1;  // ADC1_CH0 do pin 2S qua cau chia ap (GPIO1 la chan ADC, khong doi)
 #define OLED_IS_SH1106 1
 #if OLED_IS_SH1106
 U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
@@ -602,61 +602,36 @@ void handleStt() {
   server.send(ok ? 200 : 502, "application/json", js);
 }
 
-// ---- I2S mic INMP441: WS=1, BCK=2, DAT=12 (pinout.md) ----
+// ---- I2S mic INMP441: WS=8, BCK=9, DAT=10 (GPIO1 giu cho ADC pin; pinout cap nhat) ----
+// Dung ESP_I2S (arduino-esp32 4.x, IDF5): 32-bit slot -> transform 32_TO_16 (lay 16 bit cao).
+static I2SClass micI2S;
+
 static bool micInit() {
-  i2s_config_t cfg = {};
-  cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
-  cfg.sample_rate = 16000;
-  cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
-  cfg.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
-  cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
-  cfg.intr_alloc_flags = 0;
-  cfg.dma_buf_count = 4;
-  cfg.dma_buf_len = 256;
-  cfg.use_apll = false;
-  cfg.tx_desc_auto_clear = false;
-  cfg.fixed_mclk = 0;
-  if (i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL) != ESP_OK) return false;
-  i2s_pin_config_t pins = {};
-  pins.mck_io_num = I2S_PIN_NO_CHANGE;
-  pins.bck_io_num = 2;
-  pins.ws_io_num = 1;
-  pins.data_out_num = I2S_PIN_NO_CHANGE;
-  pins.data_in_num = 12;
-  if (i2s_set_pin(I2S_NUM_0, &pins) != ESP_OK) { i2s_driver_uninstall(I2S_NUM_0); return false; }
-  i2s_zero_dma_buffer(I2S_NUM_0);
+  micI2S.setPins(9, 8, -1, 10);  // bclk, ws, dout, din, mclk
+  if (!micI2S.begin(I2S_MODE_STD, 16000, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO, I2S_STD_SLOT_LEFT)) return false;
+  if (!micI2S.configureRX(16000, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO, I2S_RX_TRANSFORM_32_TO_16, I2S_STD_SLOT_LEFT)) return false;
   return true;
 }
 
 void handleListen() {
   if (needAuth()) return;
   int sec = server.hasArg("sec") ? server.arg("sec").toInt() : 2;
-  if (sec < 1) sec = 1; if (sec > 5) sec = 5;
+  if (sec < 1) sec = 1; if (sec > 4) sec = 4;
   String lang = server.hasArg("lang") ? server.arg("lang") : "vi-VN";
   if (lang.length() == 0) lang = "vi-VN";
   touchCmd();
   unsigned long t0 = millis();
-  size_t n = (size_t)16000 * sec;
-  int16_t* buf = (int16_t*)malloc(n * sizeof(int16_t));
-  if (!buf) { server.send(500, "application/json", "{\"ok\":false,\"err\":\"oom_buf\"}"); return; }
-  if (!micInit()) { free(buf); server.send(500, "application/json", "{\"ok\":false,\"err\":\"i2s_init\"}"); return; }
-  size_t got = 0;
-  uint32_t bytesRead = 0;
-  int32_t tmp[256];
-  unsigned long recStart = millis();
-  while (got < n && millis() - recStart < (unsigned long)(sec * 1000 + 2500)) {
-    i2s_read(I2S_NUM_0, (char*)tmp, sizeof(tmp), &bytesRead, pdMS_TO_TICKS(200));
-    size_t cnt = bytesRead / 4;
-    for (size_t i = 0; i < cnt && got < n; i++) buf[got++] = (int16_t)(tmp[i] >> 16);
-  }
-  i2s_driver_uninstall(I2S_NUM_0);
-  if (got < 1600) { free(buf); server.send(500, "application/json", "{\"ok\":false,\"err\":\"too_few_samples\"}"); return; }
+  if (!micInit()) { server.send(500, "application/json", "{\"ok\":false,\"err\":\"i2s_init\"}"); return; }
+  size_t wavLen = 0;
+  uint8_t* wav = micI2S.recordWAV((size_t)sec, &wavLen);
+  micI2S.end();
+  if (!wav || wavLen < 100) { if (wav) free(wav); server.send(500, "application/json", "{\"ok\":false,\"err\":\"record_fail\"}"); return; }
   String text, err; float conf = -1; int hc = 0; size_t fb = 0;
-  bool ok = googleSttCore((const uint8_t*)buf, got * 2, 16000, 1, lang, text, conf, err, hc, fb);
-  free(buf);
+  bool ok = googleSttCore(wav, wavLen, 16000, 1, lang, text, conf, err, hc, fb);
+  free(wav);
   String js = String("{\"ok\":") + (ok ? "true" : "false") +
               ",\"text\":\"" + gJsonEsc(text) + "\",\"confidence\":" + String(conf, 3) +
-              ",\"lang\":\"" + gJsonEsc(lang) + "\",\"samples\":" + String((unsigned long)got) +
+              ",\"lang\":\"" + gJsonEsc(lang) + "\",\"wav_bytes\":" + String((unsigned long)wavLen) +
               ",\"http\":" + String(hc) +
               ",\"flac_bytes\":" + String((unsigned long)fb) +
               ",\"ms\":" + String((unsigned long)(millis() - t0)) +
