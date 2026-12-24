@@ -3,26 +3,34 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nạp Firmware Robot ESP32-S3 — Servo Test</title>
+<title>Nạp Firmware Robot ESP32-S3</title>
 <style>
   body{font-family:system-ui,sans-serif;margin:40px auto;max-width:640px;padding:0 16px;line-height:1.55}
   h1{font-size:22px}
-  esp-web-install-button{margin:18px 0}
+  esp-web-install-button{margin:18px 0;display:block}
+  .warn{background:#fff3cd;border:1px solid #e6c200;border-radius:8px;padding:12px 14px;border-radius:8px}
   .note{color:#555;font-size:14px}
   code{background:#f0f0f0;padding:1px 5px;border-radius:4px}
 </style>
-<script type="module" src="https://unpkg.com/esp-web-tools@10.0.1/dist/web/install-button.js?module"></script>
+<script type="module" src="./web/install-button.js"></script>
 </head>
 <body>
-<h1>Nạp Firmware Robot ESP32-S3 (Servo Test)</h1>
-<p>1. Cắm ESP32-S3 vào máy bằng cáp USB (cổng CH343P bên phải board).<br>
-2. Bấm nút bên dưới → chọn cổng COM của board → Install.</p>
+<h1>Nạp Firmware Robot ESP32-S3 (Servo + OLED)</h1>
+<div id="noserial" class="warn" hidden>
+Trình duyệt hiện tại <b>không hỗ trợ Web Serial</b> nên chưa có nút chọn cổng COM.<br>
+Hãy mở trang này bằng <b>Chrome hoặc Edge trên máy tính</b>, cắm cáp USB vào ESP32-S3 (cổng CH343P bên phải) rồi bấm nút bên dưới.<br>
+Trên điện thoại: mở link trong app Telegram thì không nạp được — hãy copy link sang Chrome trên máy tính, hoặc nạp bằng esptool với 3 file .bin đã gửi kèm.
+</div>
+<p>1. Cắm ESP32-S3 vào máy bằng cáp USB (cổng CH343P bên phải) của board.<br>2. Bấm nút bên dưới → chọn cổng COM của board → Install.</p>
 <esp-web-install-button manifest="./manifest.json">
   <span slot="activate">Kết nối và nạp firmware</span>
   <span slot="unsupported">Trình duyệt chưa hỗ trợ Web Serial — hãy dùng Chrome hoặc Edge trên máy tính.</span>
   <span slot="not-allowed">Trang chưa phải HTTPS/localhost — Web Serial yêu cầu kết nối bảo mật.</span>
 </esp-web-install-button>
 <p class="note">Nếu nạp kẹt ở bước kết nối: giữ nút <code>BOOT</code>, nhấn-thả nút <code>RST</code>, thả <code>BOOT</code> rồi bấm lại Install.</p>
-<p class="note">Sau khi nạp xong, servo quét liên tục — đo điện áp đỏ–nâu tại header servo để kiểm tra sụt áp khi gồng tải.</p>
+<p class="note">Sau khi nạp xong: servo quét GPIO 4-7, màn OLED hiện "ROBOT S3" + trạng thái quét.</p>
+<script>
+  if (!('serial' in navigator)) { document.getElementById('noserial').hidden = false; }
+</script>
 </body>
 </html>
