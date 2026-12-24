@@ -1,53 +1,99 @@
-// Test quet 4 servo MG90S bang LEDC phan cung tren ESP32-S3
-// Dau noi: GPIO4=hong trai, GPIO5=hong phai, GPIO6=goi trai, GPIO7=goi phai
-// Canh bao: chi cap xung vao header servo khi board goc da tat STM8 (da thao chip)
+// Robot ESP32-S3: quet 4 servo MG90S (LEDC) + hien thi OLED I2C SSD1306
+// Servo: GPIO4 hong trai, GPIO5 hong phai, GPIO6 goi trai, GPIO7 goi phai
+// OLED: SDA=GPIO16, SCL=GPIO17, VCC=3V3, dia chi 0x3C (du phong 0x3D)
 #include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 
 const int servoPins[4] = {4, 5, 6, 7};
-const int PWM_FREQ = 50;          // chuan servo 50Hz
-const int PWM_RES = 14;           // 14-bit duty (0..16383)
-const int MIN_US = 1000;          // 1ms
-const int MAX_US = 2000;          // 2ms
+const int PWM_FREQ = 50;
+const int PWM_RES = 14;
+const int MIN_US = 1000;
+const int MAX_US = 2000;
+
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+bool oledOk = false;
 
 int usToDuty(int us) {
-  long duty = (long)us * 16384L / 20000L;  // 20ms chu ky
+  long duty = (long)us * 16384L / 20000L;
   if (duty < 0) duty = 0;
   if (duty > 16383) duty = 16383;
   return (int)duty;
 }
+void setServoUs(int idx, int us) { ledcWrite(servoPins[idx], usToDuty(us)); }
 
-void setServoUs(int idx, int us) {
-  ledcWrite(servoPins[idx], usToDuty(us));
+void oledInit() {
+  Wire.begin(16, 17);
+  if (display.begin(SSD1306_SWITCHCAPVCC, 0x3C) || display.begin(SSD1306_SWITCHCAPVCC, 0x3D)) {
+    oledOk = true;
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(2);
+    display.setCursor(0, 0);
+    display.println("ROBOT S3");
+    display.setTextSize(1);
+    display.setCursor(0, 26);
+    display.println("OLED OK - Servo start");
+    display.display();
+  }
+}
+
+void oledStatus(const char *line, int us) {
+  if (!oledOk) return;
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(2);
+  display.setCursor(0, 0);
+  display.println("ROBOT S3");
+  display.setTextSize(1);
+  display.setCursor(0, 26);
+  display.printf("%s\n", line);
+  display.printf("Pulse: %d us\n", us);
+  display.println("GPIO 4-7 | OLED 16/17");
+  display.display();
 }
 
 void setup() {
   Serial.begin(115200);
   delay(500);
+  oledInit();
   for (int i = 0; i < 4; i++) {
     ledcAttach(servoPins[i], PWM_FREQ, PWM_RES);
-    setServoUs(i, 1500);  // ve vi tri giua
+    setServoUs(i, 1500);
   }
-  Serial.println("Servo test san sang: quet tat ca + tung con...\n");
+  Serial.println("Servo+OLED test san sang");
+  oledStatus("Ready", 1500);
 }
 
 void loop() {
-  // Chenh 1: ca 4 con quet cung nhau (do sut ap rail servo o day)
   Serial.println("[1] Ca 4 servo quet cung nhau");
   for (int us = MIN_US; us <= MAX_US; us += 5) {
     for (int i = 0; i < 4; i++) setServoUs(i, us);
+    if ((us % 100) == 0) oledStatus("Sweep ALL", us);
     delay(15);
   }
   for (int us = MAX_US; us >= MIN_US; us -= 5) {
     for (int i = 0; i < 4; i++) setServoUs(i, us);
+    if ((us % 100) == 0) oledStatus("Sweep ALL", us);
     delay(15);
   }
-
-  // Chenh 2: tung con moot, con lai giu giua (kiem tra dung chan dung servo)
   for (int idx = 0; idx < 4; idx++) {
     Serial.printf("[2] Servo %d (GPIO%d)\n", idx, servoPins[idx]);
-    for (int us = MIN_US; us <= MAX_US; us += 10) { setServoUs(idx, us); delay(20); }
-    for (int us = MAX_US; us >= MIN_US; us -= 10) { setServoUs(idx, us); delay(20); }
+    char buf[24];
+    snprintf(buf, sizeof(buf), "Servo %d GPIO%d", idx, servoPins[idx]);
+    for (int us = MIN_US; us <= MAX_US; us += 10) {
+      setServoUs(idx, us);
+      if ((us % 200) == 0) oledStatus(buf, us);
+      delay(20);
+    }
+    for (int us = MAX_US; us >= MIN_US; us -= 10) {
+      setServoUs(idx, us);
+      if ((us % 200) == 0) oledStatus(buf, us);
+      delay(20);
+    }
     setServoUs(idx, 1500);
+    oledStatus(buf, 1500);
     delay(300);
   }
 }
