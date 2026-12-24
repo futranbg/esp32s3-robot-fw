@@ -25,6 +25,8 @@ U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 #endif
 
 WebServer server(80);
+const char* ROBOT_PASS = "0000@bcd";
+bool needAuth() { if (server.authenticate("robot", ROBOT_PASS)) return false; server.requestAuthentication(); return true; }
 Preferences prefs;
 bool demoMode = true;
 bool staMode = false;
@@ -180,6 +182,15 @@ void drawMouth(int mode) {
   else { u8g2.drawLine(cx - 6, 49, cx + 6, 49); }
 }
 void oledFace() {
+  if (millis() < 10000) {
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_helvB14_tf); u8g2.drawStr(0, 15, "ROBOT S3");
+    u8g2.setFont(u8g2_font_6x10_tf);
+    u8g2.drawStr(0, 34, myIp.c_str());
+    u8g2.drawStr(0, 47, staMode ? "robot-s3.local" : "Setup: RobotS3-Setup");
+    u8g2.drawStr(0, 60, "Remote: /remote");
+    u8g2.sendBuffer(); return;
+  }
   int mode = 0;
   unsigned long now = millis();
   if (now < exprFlashUntil) mode = (exprFlash == 1) ? 4 : 3;
@@ -198,7 +209,8 @@ void oledFace() {
   u8g2.sendBuffer();
 }
 const char REMOTE_HTML[] = R"HTML(<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>RobotS3 Remote</title><style>body{font-family:system-ui,sans-serif;background:#14161c;color:#eee;text-align:center;margin:0;padding:14px}h1{font-size:19px;margin:6px 0}#pad{width:210px;height:210px;margin:14px auto;border:3px solid #3a4152;border-radius:50%;position:relative;touch-action:none;background:#1b1f29}#knob{width:66px;height:66px;border-radius:50%;background:#ffb703;position:absolute;left:72px;top:72px;box-shadow:0 3px 8px rgba(0,0,0,.5)}.row button{background:#2a3040;color:#eee;border:1px solid #4a5468;border-radius:10px;padding:11px 13px;margin:4px;font-size:15px}.row button:active{background:#3d4a66}#st{color:#9fb4d8;font-size:13px;margin-top:8px;min-height:18px}</style></head><body><h1>RobotS3 — Điều khiển</h1><div>Kéo núm tròn: lên = tiến, xuống = lùi, trái/phải = xoay</div><div id="pad"><div id="knob"></div></div><div class="row"><button id="bWalk">Đi tới 4 bước</button><button id="bTip">Nhón chân</button><button id="bNeu">Đứng thẳng</button><button id="bStop">DỪNG</button></div><div id="st">Sẵn sàng</div><script>const pad=document.getElementById('pad'),knob=document.getElementById('knob'),st=document.getElementById('st');let vx=0,wz=0,drag=false,last=0;function show(t){st.textContent=t}function send(vx,wz){fetch('/api/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vx:vx,wz:wz})}).then(r=>r.text()).then(()=>show('vx='+vx.toFixed(2)+' wz='+wz.toFixed(2))).catch(()=>show('Mất kết nối robot'))}function setKnob(dx,dy){knob.style.left=(72+dx)+'px';knob.style.top=(72+dy)+'px'}function upd(e){const r=pad.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2;let dx=e.clientX-cx,dy=e.clientY-cy;const m=Math.max(Math.abs(dx),Math.abs(dy)),lim=72;if(m>lim){dx*=lim/m;dy*=lim/m}vx=-dy/lim;wz=dx/lim;setKnob(dx,dy);const n=Date.now();if(n-last>90){last=n;send(vx,wz)}}pad.addEventListener('pointerdown',e=>{drag=true;pad.setPointerCapture(e.pointerId);upd(e)});pad.addEventListener('pointermove',e=>{if(drag)upd(e)});function end(){if(!drag)return;drag=false;setKnob(0,0);send(0,0)}pad.addEventListener('pointerup',end);pad.addEventListener('pointercancel',end);function post(u,b){fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:b||'{}'}).then(()=>show('OK '+u)).catch(()=>show('Lỗi'))}document.getElementById('bStop').onclick=()=>post('/api/stop');document.getElementById('bTip').onclick=()=>post('/api/pose',JSON.stringify({name:'tiptoe'}));document.getElementById('bNeu').onclick=()=>post('/api/pose',JSON.stringify({name:'neutral'}));document.getElementById('bWalk').onclick=()=>post('/api/walk',JSON.stringify({dir:'fwd',steps:4}));</script></body></html>)HTML";
-void handleRemote() { server.send(200, "text/html", REMOTE_HTML); }
+void handleRemote() {
+  if (needAuth()) return; server.send(200, "text/html", REMOTE_HTML); }
 void handleRoot() {
   if (staMode) { server.sendHeader("Location", "/remote"); server.send(303); return; }
   String html = "<html><body><h2>RobotS3 setup WiFi</h2><form method=POST action=/save>SSID: <input name=ssid><br>Pass: <input name=pass type=password><br><button>Luu va khoi dong lai</button></form></body></html>";
@@ -219,29 +231,34 @@ void handleStatus() {
   server.send(200, "application/json", buf);
 }
 void handleServo() {
+  if (needAuth()) return;
   String body = server.arg("plain"); int i = 0, us = 1500;
   extractInt(body, "i", i);
   if (extractInt(body, "us", us)) { cancelGait(); demoMode = false; touchCmd(); if (i >= 0 && i < 4) applyUs(i, us); server.send(200, "application/json", "{\"ok\":true}"); }
   else server.send(400, "application/json", "{\"ok\":false}");
 }
 void handleServoAll() {
+  if (needAuth()) return;
   String body = server.arg("plain"); int us = 1500;
   if (extractInt(body, "us", us)) { cancelGait(); demoMode = false; touchCmd(); for (int k = 0; k < 4; k++) applyUs(k, us); server.send(200, "application/json", "{\"ok\":true}"); }
   else server.send(400, "application/json", "{\"ok\":false}");
 }
 void handleWalk() {
+  if (needAuth()) return;
   String body = server.arg("plain"); String dir = "fwd"; int steps = 4;
   extractStr(body, "dir", dir); extractInt(body, "steps", steps);
   startGait(dir == "back" ? -1 : 1, 0, steps * 2);
   server.send(200, "application/json", "{\"ok\":true,\"gait\":\"walk\"}");
 }
 void handleTurn() {
+  if (needAuth()) return;
   String body = server.arg("plain"); String t = "right"; int steps = 6;
   extractStr(body, "turn", t); extractInt(body, "steps", steps);
   startGait(1, t == "left" ? -1 : 1, steps * 2);
   server.send(200, "application/json", "{\"ok\":true,\"gait\":\"turn\"}");
 }
 void handlePose() {
+  if (needAuth()) return;
   String body = server.arg("plain"); String name = "neutral";
   extractStr(body, "name", name);
   if (name == "tiptoe") { const int tg[4] = {1500, 1500, 1850, 1150}; startPose(tg); }
@@ -249,12 +266,14 @@ void handlePose() {
   server.send(200, "application/json", "{\"ok\":true,\"pose\":\"" + name + "\"}");
 }
 void handleStop() {
+  if (needAuth()) return;
   touchCmd(); exprFlash = 1; exprFlashUntil = millis() + 900;
   if (gait.active) { gait.stopping = true; gait.ampTarget = 0.0f; }
   else { const int tg[4] = {1500, 1500, 1500, 1500}; startPose(tg); }
   server.send(200, "application/json", "{\"ok\":true,\"stop\":true}");
 }
 void handleStream() {
+  if (needAuth()) return;
   String body = server.arg("plain");
   float vx = constrain(extractFloat(body, "vx", 0.0f), -1.0f, 1.0f);
   float wz = constrain(extractFloat(body, "wz", 0.0f), -1.0f, 1.0f);
