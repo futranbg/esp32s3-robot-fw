@@ -1,5 +1,5 @@
 {
-  "name": "Robot ESP32-S3 \u2014 fw0.8.1 RelaxIdle",
+  "name": "Robot ESP32-S3 — fw0.9 DirectGoogleSTT",
   "version": "0.9.0",
   "new_install_prompt_erase": false,
   "builds": [
