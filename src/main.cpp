@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw0.5 — gait onboard + stream RC + remote web tren robot + bieu cam OLED
+// Robot ESP32-S3 fw0.9 (direct Google STT /api/stt /api/listen) — gait onboard + stream RC + remote web tren robot + bieu cam OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -11,13 +11,16 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
+#include <WiFiClient.h>
+#include <HTTPClient.h>
+#include <driver/i2s.h>
 
 const int servoPins[4] = {4, 5, 6, 7};
 const int PWM_FREQ = 50;
 const int PWM_RES = 14;
 const int MIN_US = 1000;
 const int MAX_US = 2000;
-const int BAT_PIN = 1;
+const int BAT_PIN = 47;  // theo pinout.md (GPIO1/2/12 danh cho I2S mic INMP441)
 #define OLED_IS_SH1106 1
 #if OLED_IS_SH1106
 U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
@@ -364,6 +367,305 @@ void handleStream() {
   gait.totalSteps = 100000;
   server.send(200, "application/json", "{\"ok\":true,\"stream\":true}");
 }
+// ================= Google Web Speech STT (robot -> Google truc tiep, khong qua dien thoai) =================
+// Endpoint: POST http://www.google.com/speech-api/v2/recognize (giong Web Speech API cua Chromium)
+// Body gui len: FLAC 16kHz mono (tu ma hoa o day bang verbatim subframes) hoac WAV/PCM16LE roi tu chuyen.
+const char* GOOGLE_STT_KEY = "AIzaSyBOti4mM-6x9WDnZIjIeyEU21OpBXqWBgw";
+
+static uint8_t gCrc8(const uint8_t* d, size_t n) {
+  uint8_t c = 0;
+  for (size_t i = 0; i < n; i++) {
+    c ^= d[i];
+    for (int k = 0; k < 8; k++) c = (c & 0x80) ? (uint8_t)((c << 1) ^ 0x07) : (uint8_t)(c << 1);
+  }
+  return c;
+}
+static uint16_t gCrc16(const uint8_t* d, size_t n) {
+  uint16_t c = 0;
+  for (size_t i = 0; i < n; i++) {
+    c ^= ((uint16_t)d[i]) << 8;
+    for (int k = 0; k < 8; k++) c = (c & 0x8000) ? (uint16_t)((c << 1) ^ 0x8005) : (uint16_t)(c << 1);
+  }
+  return c;
+}
+static size_t gUtf8Num(uint32_t n, uint8_t* o) {
+  if (n < 0x80) { o[0] = (uint8_t)n; return 1; }
+  if (n < 0x800) { o[0] = 0xC0 | (n >> 6); o[1] = 0x80 | (n & 0x3F); return 2; }
+  if (n < 0x10000) { o[0] = 0xE0 | (n >> 12); o[1] = 0x80 | ((n >> 6) & 0x3F); o[2] = 0x80 | (n & 0x3F); return 3; }
+  o[0] = 0xF0 | (n >> 18); o[1] = 0x80 | ((n >> 12) & 0x3F); o[2] = 0x80 | ((n >> 6) & 0x3F); o[3] = 0x80 | (n & 0x3F);
+  return 4;
+}
+
+// Minimal FLAC encoder: verbatim subframes, 16-bit mono, fixed block 4096, sample rate in STREAMINFO.
+// Nguon: s (int16) hoac le (PCM16LE bytes) neu s==nullptr. Tra ve so byte da ghi.
+static size_t flacEncodeMono(const int16_t* s, const uint8_t* le, size_t n, int rate, uint8_t* out) {
+  const int BLK = 4096;
+  size_t pos = 0;
+  out[pos++] = 'f'; out[pos++] = 'L'; out[pos++] = 'a'; out[pos++] = 'C';
+  out[pos++] = 0x80; out[pos++] = 0; out[pos++] = 0; out[pos++] = 34;
+  uint8_t* si = out + pos; memset(si, 0, 34); pos += 34;
+  si[0] = (BLK >> 8) & 0xFF; si[1] = BLK & 0xFF;
+  si[2] = (BLK >> 8) & 0xFF; si[3] = BLK & 0xFF;
+  uint64_t v = ((uint64_t)rate << 44) | (15ULL << 36) | ((uint64_t)n & 0xFFFFFFFFFULL);
+  for (int i = 0; i < 8; i++) si[10 + i] = (uint8_t)(v >> (56 - 8 * i));
+  size_t nBlocks = (n + BLK - 1) / BLK;
+  for (size_t bn = 0; bn < nBlocks; bn++) {
+    size_t frameStart = pos;
+    uint8_t hdr[16]; int hp = 0;
+    hdr[hp++] = 0xFF; hdr[hp++] = 0xF8; hdr[hp++] = 0xC0; hdr[hp++] = 0x08;
+    hp += gUtf8Num((uint32_t)bn, hdr + hp);
+    hdr[hp] = gCrc8(hdr, hp); hp++;
+    memcpy(out + pos, hdr, hp); pos += hp;
+    out[pos++] = 0x02;  // VERBATIM subframe, no wasted bits
+    size_t start = bn * BLK;
+    for (int i = 0; i < BLK; i++) {
+      size_t idx = start + i;
+      int16_t v16 = 0;
+      if (idx < n) {
+        if (s) v16 = s[idx];
+        else { uint16_t lo = le[idx * 2]; uint16_t hi = ((uint16_t)le[idx * 2 + 1]) << 8; v16 = (int16_t)(lo | hi); }
+      }
+      out[pos++] = (uint8_t)((v16 >> 8) & 0xFF);
+      out[pos++] = (uint8_t)(v16 & 0xFF);
+    }
+    uint16_t crc = gCrc16(out + frameStart, pos - frameStart);
+    out[pos++] = (crc >> 8) & 0xFF;
+    out[pos++] = crc & 0xFF;
+  }
+  return pos;
+}
+
+struct AudioPcm { const uint8_t* data; size_t len; int rate; int ch; };
+
+static bool parseAudioBody(const uint8_t* body, size_t len, int defRate, int defCh, AudioPcm& a) {
+  a.data = body; a.len = len; a.rate = defRate; a.ch = defCh;
+  if (len >= 44 && !memcmp(body, "RIFF", 4) && !memcmp(body + 8, "WAVE", 4)) {
+    size_t off = 12;
+    while (off + 8 <= len) {
+      uint32_t sz = 0; memcpy(&sz, body + off + 4, 4);
+      if (!memcmp(body + off, "fmt ", 4) && off + 24 <= len) {
+        uint16_t ch = 0; memcpy(&ch, body + off + 10, 2);
+        uint32_t r = 0; memcpy(&r, body + off + 12, 4);
+        uint16_t bits = 0; memcpy(&bits, body + off + 22, 2);
+        if (ch == 1 || ch == 2) a.ch = ch;
+        if (r >= 8000 && r <= 48000) a.rate = (int)r;
+        if (bits != 16) return false;
+      } else if (!memcmp(body + off, "data", 4)) {
+        size_t dlen = (sz <= (len - (off + 8))) ? (size_t)sz : (len - (off + 8));
+        a.data = body + off + 8; a.len = dlen;
+        return true;
+      }
+      off += 8 + (size_t)sz + (sz & 1);
+    }
+    return false;
+  }
+  return true;  // raw PCM16LE
+}
+
+// Convert to mono 16k int16 buffer (caller frees). Returns nullptr on OOM.
+static int16_t* audioToMono16k(const AudioPcm& a, size_t& outN) {
+  outN = 0;
+  if (a.len < 2 || a.ch < 1) return nullptr;
+  size_t frames = a.len / (2 * a.ch);
+  if (frames == 0) return nullptr;
+  int16_t* tmp = (int16_t*)malloc(frames * sizeof(int16_t));
+  if (!tmp) return nullptr;
+  for (size_t i = 0; i < frames; i++) {
+    if (a.ch == 1) {
+      uint16_t lo = a.data[i * 2], hi = ((uint16_t)a.data[i * 2 + 1]) << 8;
+      tmp[i] = (int16_t)(lo | hi);
+    } else {
+      uint16_t l0 = a.data[i * 4], l1 = ((uint16_t)a.data[i * 4 + 1]) << 8;
+      uint16_t r0 = a.data[i * 4 + 2], r1 = ((uint16_t)a.data[i * 4 + 3]) << 8;
+      int16_t l = (int16_t)(l0 | l1), r = (int16_t)(r0 | r1);
+      tmp[i] = (int16_t)(((int)l + (int)r) / 2);
+    }
+  }
+  if (a.rate == 16000) { outN = frames; return tmp; }
+  size_t outNn = (size_t)((double)frames * 16000.0 / (double)a.rate + 0.5);
+  if (outNn == 0) { free(tmp); return nullptr; }
+  int16_t* out = (int16_t*)malloc(outNn * sizeof(int16_t));
+  if (!out) { free(tmp); return nullptr; }
+  double ratio = 16000.0 / (double)a.rate;
+  for (size_t i = 0; i < outNn; i++) {
+    double src = (double)i / ratio;
+    size_t i0 = (size_t)src; if (i0 >= frames) i0 = frames - 1;
+    size_t i1 = (i0 + 1 < frames) ? i0 + 1 : i0;
+    double f = src - (double)i0;
+    out[i] = (int16_t)lround((double)tmp[i0] * (1.0 - f) + (double)tmp[i1] * f);
+  }
+  free(tmp);
+  outN = outNn;
+  return out;
+}
+
+static String gJsonEsc(const String& s) {
+  String o;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') o += '\\';
+    if ((uint8_t)c >= 0x20) o += c;
+  }
+  return o;
+}
+
+// Core: audio bytes (WAV or PCM16LE) -> google STT -> outText/outConf.
+static bool googleSttCore(const uint8_t* body, size_t len, int defRate, int defCh, const String& lang,
+                          String& outText, float& outConf, String& err, int& httpCode, size_t& flacBytes) {
+  outText = ""; outConf = -1; err = ""; httpCode = 0; flacBytes = 0;
+  AudioPcm a;
+  if (!parseAudioBody(body, len, defRate, defCh, a)) { err = "bad_audio_or_not_16bit"; return false; }
+  const int16_t* mono = nullptr;
+  const uint8_t* le = nullptr;
+  size_t n = 0;
+  int16_t* monoAlloc = nullptr;
+  if (a.rate == 16000 && a.ch == 1) {
+    n = a.len / 2; le = a.data;
+  } else {
+    monoAlloc = audioToMono16k(a, n);
+    if (!monoAlloc) { err = "oom_convert"; return false; }
+    mono = monoAlloc;
+  }
+  if (n == 0) { if (monoAlloc) free(monoAlloc); err = "empty_audio"; return false; }
+  size_t nBlocks = (n + 4095) / 4096;
+  size_t cap = 64 + nBlocks * (4096 * 2 + 32);
+  uint8_t* flac = (uint8_t*)malloc(cap);
+  if (!flac) { if (monoAlloc) free(monoAlloc); err = "oom_flac"; return false; }
+  size_t flen = flacEncodeMono(mono, le, n, 16000, flac);
+  if (monoAlloc) free(monoAlloc);
+  flacBytes = flen;
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(15000);
+  String url = String("http://www.google.com/speech-api/v2/recognize?client=chromium&lang=") + lang +
+               "&key=" + String(GOOGLE_STT_KEY) + "&pFilter=0";
+  if (!http.begin(client, url)) { free(flac); err = "http_begin"; return false; }
+  http.addHeader("Content-Type", "audio/x-flac; rate=16000");
+  httpCode = http.POST(flac, flen);
+  free(flac);
+  if (httpCode != 200) { err = "http_" + String(httpCode); http.end(); return false; }
+  String resp = http.getString();
+  http.end();
+
+  String best = ""; float bestConf = -1;
+  int from = 0;
+  while (true) {
+    int i = resp.indexOf("\"transcript\":", from);
+    if (i < 0) break;
+    int q1 = resp.indexOf('"', i + 13);
+    if (q1 < 0) break;
+    int e = q1 + 1; bool esc = false;
+    while (e < (int)resp.length()) {
+      char c = resp[e];
+      if (esc) esc = false;
+      else if (c == '\\') esc = true;
+      else if (c == '"') break;
+      e++;
+    }
+    String t = resp.substring(q1 + 1, e);
+    t.replace("\\\"", "\"");
+    t.replace("\\\\", "\\");
+    float conf = -1;
+    int ci = resp.indexOf("\"confidence\":", e);
+    if (ci >= 0 && ci < e + 60) conf = resp.substring(ci + 13).toFloat();
+    if (t.length()) { best = t; bestConf = conf; }
+    from = e + 1;
+  }
+  outText = best; outConf = bestConf;
+  if (best.length() == 0) { err = "no_transcript"; return false; }
+  return true;
+}
+
+void handleStt() {
+  if (needAuth()) return;
+  String lang = server.hasArg("lang") ? server.arg("lang") : "vi-VN";
+  if (lang.length() == 0) lang = "vi-VN";
+  int rate = server.hasArg("rate") ? server.arg("rate").toInt() : 16000;
+  if (rate < 8000 || rate > 48000) rate = 16000;
+  int ch = server.hasArg("channels") ? server.arg("channels").toInt() : 1;
+  if (ch != 1 && ch != 2) ch = 1;
+  String body = server.arg("plain");
+  if (body.length() == 0) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"empty_body\"}"); return; }
+  touchCmd();
+  unsigned long t0 = millis();
+  String text, err; float conf = -1; int hc = 0; size_t fb = 0;
+  bool ok = googleSttCore((const uint8_t*)body.c_str(), body.length(), rate, ch, lang, text, conf, err, hc, fb);
+  String js = String("{\"ok\":") + (ok ? "true" : "false") +
+              ",\"text\":\"" + gJsonEsc(text) + "\",\"confidence\":" + String(conf, 3) +
+              ",\"lang\":\"" + gJsonEsc(lang) + "\",\"http\":" + String(hc) +
+              ",\"flac_bytes\":" + String((unsigned long)fb) +
+              ",\"ms\":" + String((unsigned long)(millis() - t0)) +
+              ",\"heap\":" + String((unsigned long)ESP.getFreeHeap());
+  if (!ok) js += ",\"err\":\"" + gJsonEsc(err) + "\"";
+  js += "}";
+  server.send(ok ? 200 : 502, "application/json", js);
+}
+
+// ---- I2S mic INMP441: WS=1, BCK=2, DAT=12 (pinout.md) ----
+static bool micInit() {
+  i2s_config_t cfg = {};
+  cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
+  cfg.sample_rate = 16000;
+  cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
+  cfg.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
+  cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  cfg.intr_alloc_flags = 0;
+  cfg.dma_buf_count = 4;
+  cfg.dma_buf_len = 256;
+  cfg.use_apll = false;
+  cfg.tx_desc_auto_clear = false;
+  cfg.fixed_mclk = 0;
+  if (i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL) != ESP_OK) return false;
+  i2s_pin_config_t pins = {};
+  pins.mck_io_num = I2S_PIN_NO_CHANGE;
+  pins.bck_io_num = 2;
+  pins.ws_io_num = 1;
+  pins.data_out_num = I2S_PIN_NO_CHANGE;
+  pins.data_in_num = 12;
+  if (i2s_set_pin(I2S_NUM_0, &pins) != ESP_OK) { i2s_driver_uninstall(I2S_NUM_0); return false; }
+  i2s_zero_dma_buffer(I2S_NUM_0);
+  return true;
+}
+
+void handleListen() {
+  if (needAuth()) return;
+  int sec = server.hasArg("sec") ? server.arg("sec").toInt() : 2;
+  if (sec < 1) sec = 1; if (sec > 5) sec = 5;
+  String lang = server.hasArg("lang") ? server.arg("lang") : "vi-VN";
+  if (lang.length() == 0) lang = "vi-VN";
+  touchCmd();
+  unsigned long t0 = millis();
+  size_t n = (size_t)16000 * sec;
+  int16_t* buf = (int16_t*)malloc(n * sizeof(int16_t));
+  if (!buf) { server.send(500, "application/json", "{\"ok\":false,\"err\":\"oom_buf\"}"); return; }
+  if (!micInit()) { free(buf); server.send(500, "application/json", "{\"ok\":false,\"err\":\"i2s_init\"}"); return; }
+  size_t got = 0;
+  uint32_t bytesRead = 0;
+  int32_t tmp[256];
+  unsigned long recStart = millis();
+  while (got < n && millis() - recStart < (unsigned long)(sec * 1000 + 2500)) {
+    i2s_read(I2S_NUM_0, (char*)tmp, sizeof(tmp), &bytesRead, pdMS_TO_TICKS(200));
+    size_t cnt = bytesRead / 4;
+    for (size_t i = 0; i < cnt && got < n; i++) buf[got++] = (int16_t)(tmp[i] >> 16);
+  }
+  i2s_driver_uninstall(I2S_NUM_0);
+  if (got < 1600) { free(buf); server.send(500, "application/json", "{\"ok\":false,\"err\":\"too_few_samples\"}"); return; }
+  String text, err; float conf = -1; int hc = 0; size_t fb = 0;
+  bool ok = googleSttCore((const uint8_t*)buf, got * 2, 16000, 1, lang, text, conf, err, hc, fb);
+  free(buf);
+  String js = String("{\"ok\":") + (ok ? "true" : "false") +
+              ",\"text\":\"" + gJsonEsc(text) + "\",\"confidence\":" + String(conf, 3) +
+              ",\"lang\":\"" + gJsonEsc(lang) + "\",\"samples\":" + String((unsigned long)got) +
+              ",\"http\":" + String(hc) +
+              ",\"flac_bytes\":" + String((unsigned long)fb) +
+              ",\"ms\":" + String((unsigned long)(millis() - t0)) +
+              ",\"heap\":" + String((unsigned long)ESP.getFreeHeap());
+  if (!ok) js += ",\"err\":\"" + gJsonEsc(err) + "\"";
+  js += "}";
+  server.send(ok ? 200 : 502, "application/json", js);
+}
+
 void setupWiFiAndServer() {
   prefs.begin("robotcfg", false);
   String ssid = prefs.getString("ssid", "");
@@ -389,6 +691,8 @@ void setupWiFiAndServer() {
   server.on("/api/stop", HTTP_POST, handleStop);
   server.on("/api/stream", HTTP_POST, handleStream);
   server.on("/api/motion", HTTP_POST, handleMotion);
+  server.on("/api/stt", HTTP_POST, handleStt);
+  server.on("/api/listen", HTTP_POST, handleListen);
   server.begin();
 }
 void setup() {
