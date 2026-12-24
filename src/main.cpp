@@ -35,6 +35,8 @@ int servoUs[4] = {1500, 1500, 1500, 1500};
 String myIp = "-";
 unsigned long lastOledMs = 0;
 unsigned long lastCmdMs = 0;
+bool relaxed = false;
+const unsigned long RELAX_IDLE_MS = 60000UL;
 unsigned long lastStreamMs = 0;
 unsigned long exprFlashUntil = 0;
 int exprFlash = 0;
@@ -74,9 +76,14 @@ int usToDuty(int us) {
 void applyUs(int idx, int us) {
   us = constrain(us, MIN_US, MAX_US);
   servoUs[idx] = us;
+  relaxed = false;
   ledcWrite(servoPins[idx], usToDuty(us));
 }
-void touchCmd() { lastCmdMs = millis(); }
+void relaxServos() {
+  for (int i = 0; i < 4; i++) { servoUs[i] = 1500; ledcWrite(servoPins[i], 0); }
+  relaxed = true;
+}
+void touchCmd() { lastCmdMs = millis(); if (relaxed) relaxed = false; }
 float readBatteryV() {
   long s = 0; for (int i = 0; i < 8; i++) { s += analogRead(BAT_PIN); delay(2); }
   return (s / 8.0f) / 4095.0f * 3.3f * (133.0f / 33.0f);
@@ -203,7 +210,8 @@ void oledFace() {
   }
   int mode = 0;
   unsigned long now = millis();
-  if (now < exprFlashUntil) mode = (exprFlash == 1) ? 4 : 3;
+  if (relaxed) mode = 2;
+  else if (now < exprFlashUntil) mode = (exprFlash == 1) ? 4 : 3;
   else if (gait.active || poseAnim.active) mode = 1;
   else if (!demoMode && lastCmdMs > 0 && now - lastCmdMs > 20000) mode = 2;
   bool blink = (mode == 0 || mode == 1) && ((now % 3200) < 130);
@@ -284,10 +292,10 @@ void handleSave() {
 }
 void handleStatus() {
   float v = readBatteryV();
-  char buf[400];
-  snprintf(buf, sizeof(buf), "{\"ip\":\"%s\",\"sta\":%s,\"demo\":%s,\"gait\":\"%s\",\"motion\":\"%s\",\"servo\":[%d,%d,%d,%d],\"batV\":%.2f,\"batPct\":%d}",
+  char buf[430];
+  snprintf(buf, sizeof(buf), "{\"ip\":\"%s\",\"sta\":%s,\"demo\":%s,\"gait\":\"%s\",\"motion\":\"%s\",\"servo\":[%d,%d,%d,%d],\"batV\":%.2f,\"batPct\":%d,\"relaxed\":%s}",
            myIp.c_str(), staMode ? "true" : "false", demoMode ? "true" : "false", gaitStateStr().c_str(), motion.active ? motion.name.c_str() : "-",
-           servoUs[0], servoUs[1], servoUs[2], servoUs[3], v, batteryPct(v));
+           servoUs[0], servoUs[1], servoUs[2], servoUs[3], v, batteryPct(v), relaxed ? "true" : "false");
   server.send(200, "application/json", buf);
 }
 void handleServo() {
@@ -397,7 +405,7 @@ void loop() {
   if (motion.active) motionUpdate(dt);
   else if (gait.active) gaitUpdate(dt);
   else if (poseAnim.active) poseUpdate(dt);
-  else if (demoMode) {
+  else if (demoMode && !relaxed) {
     static float ph = 0.0f;
     ph += dt * (2.0f * PI / 2.4f);
     int hipOff = (int)(110.0f * sinf(ph));
@@ -405,6 +413,11 @@ void loop() {
     applyUs(1, 1500 + hipOff);
     applyUs(2, 1500);
     applyUs(3, 1500);
+  }
+  if (!relaxed && !gait.active && !motion.active && !poseAnim.active && now - lastCmdMs >= RELAX_IDLE_MS) {
+    for (int i = 0; i < 4; i++) applyUs(i, 1500);
+    relaxServos();
+    demoMode = false;
   }
   if (now - lastOledMs >= 250) { lastOledMs = now; oledFace(); }
 }
