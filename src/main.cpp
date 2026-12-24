@@ -83,7 +83,13 @@ void relaxServos() {
   for (int i = 0; i < 4; i++) { servoUs[i] = 1500; ledcWrite(servoPins[i], 0); }
   relaxed = true;
 }
-void touchCmd() { lastCmdMs = millis(); if (relaxed) relaxed = false; }
+void wakeFromRelax() {
+  if (!relaxed) return;
+  relaxed = false;
+  for (int i = 0; i < 4; i++) ledcWrite(servoPins[i], usToDuty(1500));
+  servoUs[0] = servoUs[1] = servoUs[2] = servoUs[3] = 1500;
+}
+void touchCmd() { lastCmdMs = millis(); wakeFromRelax(); }
 float readBatteryV() {
   long s = 0; for (int i = 0; i < 8; i++) { s += analogRead(BAT_PIN); delay(2); }
   return (s / 8.0f) / 4095.0f * 3.3f * (133.0f / 33.0f);
@@ -393,6 +399,7 @@ void setup() {
   for (int i = 0; i < 4; i++) { ledcAttach(servoPins[i], PWM_FREQ, PWM_RES); applyUs(i, 1500); }
   setupWiFiAndServer();
   Serial.printf("WiFi %s ip=%s\n", staMode ? "STA" : "AP", myIp.c_str());
+  lastCmdMs = millis();
   oledFace();
 }
 void loop() {

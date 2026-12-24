@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 \u2014 fw0.8 RelaxIdle",
-  "version": "0.8.0",
+  "name": "Robot ESP32-S3 \u2014 fw0.8.1 RelaxIdle",
+  "version": "0.8.1",
   "new_install_prompt_erase": false,
   "builds": [
     {
