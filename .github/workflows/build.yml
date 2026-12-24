@@ -1,0 +1,32 @@
+name: Build ESP32-S3 firmware
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+      - name: Build firmware
+        run: pio run -e esp32-s3-devkitc-1
+      - name: Collect bins
+        run: |
+          mkdir -p dist
+          cp .pio/build/esp32-s3-devkitc-1/bootloader.bin dist/
+          cp .pio/build/esp32-s3-devkitc-1/partitions.bin dist/
+          cp .pio/build/esp32-s3-devkitc-1/firmware.bin dist/
+          ls -la dist
+      - name: Publish release fw0.1.0
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fw0.1.0
+          name: Servo Test fw0.1.0
+          files: dist/*

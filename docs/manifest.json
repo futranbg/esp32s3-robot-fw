@@ -1,0 +1,24 @@
+{
+  "name": "Robot ESP32-S3 \u2014 Servo Test",
+  "version": "0.1.0",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "https://github.com/futranbg/esp32s3-robot-fw/releases/download/fw0.1.0/bootloader.bin",
+          "offset": 0
+        },
+        {
+          "path": "https://github.com/futranbg/esp32s3-robot-fw/releases/download/fw0.1.0/partitions.bin",
+          "offset": 32768
+        },
+        {
+          "path": "https://github.com/futranbg/esp32s3-robot-fw/releases/download/fw0.1.0/firmware.bin",
+          "offset": 65536
+        }
+      ]
+    }
+  ]
+}
