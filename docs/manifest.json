@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 \u2014 fw0.6 Gait RollAnkle",
-  "version": "0.6.0",
+  "name": "Robot ESP32-S3 \u2014 fw0.7 MotionJSON",
+  "version": "0.7.0",
   "new_install_prompt_erase": false,
   "builds": [
     {

@@ -10,6 +10,7 @@
 #include <ESPmDNS.h>
 #include <WebServer.h>
 #include <Preferences.h>
+#include <ArduinoJson.h>
 
 const int servoPins[4] = {4, 5, 6, 7};
 const int PWM_FREQ = 50;
@@ -56,6 +57,15 @@ struct Gait {
   float ampTarget = 0.0f;
 } gait;
 struct PoseAnim { bool active=false; float t=0; int from[4]; int to[4]; } poseAnim;
+// ---- Motion file player (JSON keyframes) ----
+struct MFrame { float t; int us[4]; };
+struct Motion {
+  bool active = false;
+  float t = 0; float dur = 0;
+  int loops = 0; int loopsDone = 0;
+  String name = "-";
+  std::vector<MFrame> fr;
+} motion;
 
 int usToDuty(int us) {
   long d = (long)us * 16384L / 20000L;
@@ -95,7 +105,7 @@ float extractFloat(const String& j, const char* key, float def) {
   int c = j.indexOf(':', p + pat.length()); if (c < 0) return def;
   return j.substring(c + 1).toFloat();
 }
-void cancelGait() { gait.active = false; gait.stopping = false; gait.stream = false; poseAnim.active = false; }
+void cancelGait() { gait.active = false; gait.stopping = false; gait.stream = false; poseAnim.active = false; motion.active = false; }
 void startGait(int dir, int turn, int steps) {
   demoMode = false; touchCmd();
   poseAnim.active = false;
@@ -208,6 +218,52 @@ void oledFace() {
   u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(0, 62, buf);
   u8g2.sendBuffer();
 }
+void motionUpdate(float dt) {
+  if (!motion.active || motion.fr.empty()) return;
+  motion.t += dt;
+  if (motion.t >= motion.dur) {
+    motion.loopsDone++;
+    if (motion.loops == 0 || motion.loopsDone > motion.loops) {
+      motion.active = false;
+      MFrame &last = motion.fr.back();
+      for (int i = 0; i < 4; i++) applyUs(i, last.us[i]);
+      return;
+    }
+    motion.t -= motion.dur;
+  }
+  int n = motion.fr.size();
+  int idx = 0;
+  while (idx + 1 < n && motion.fr[idx + 1].t <= motion.t) idx++;
+  if (idx + 1 >= n) { MFrame &last = motion.fr.back(); for (int i = 0; i < 4; i++) applyUs(i, last.us[i]); return; }
+  MFrame &a = motion.fr[idx]; MFrame &b = motion.fr[idx + 1];
+  float span = b.t - a.t; if (span < 0.0001f) span = 0.0001f;
+  float f = (motion.t - a.t) / span; if (f < 0) f = 0; if (f > 1) f = 1;
+  for (int i = 0; i < 4; i++) applyUs(i, a.us[i] + (int)((b.us[i] - a.us[i]) * f));
+}
+void handleMotion() {
+  if (needAuth()) return;
+  String body = server.arg("plain");
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"json\"}"); return; }
+  motion.fr.clear();
+  JsonArray arr = doc["frames"];
+  if (arr.isNull()) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"no frames\"}"); return; }
+  for (JsonObject fo : arr) {
+    MFrame mf; mf.t = fo["t"] | 0.0f;
+    JsonArray u = fo["us"];
+    for (int i = 0; i < 4; i++) mf.us[i] = u[i] | 1500;
+    motion.fr.push_back(mf);
+  }
+  if (motion.fr.size() < 2) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"too few frames\"}"); return; }
+  motion.name = doc["name"] | String("motion");
+  motion.loops = doc["loop"] | 0;
+  motion.dur = motion.fr.back().t;
+  motion.t = 0; motion.loopsDone = 0; motion.active = true;
+  demoMode = false; gait.active = false; poseAnim.active = false; touchCmd();
+  char buf[120];
+  snprintf(buf, sizeof(buf), "{\"ok\":true,\"frames\":%d,\"dur\":%.2f}", motion.fr.size(), motion.dur);
+  server.send(200, "application/json", buf);
+}
 const char REMOTE_HTML[] = R"HTML(<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>RobotS3 Remote</title><style>body{font-family:system-ui,sans-serif;background:#14161c;color:#eee;text-align:center;margin:0;padding:14px}h1{font-size:19px;margin:6px 0}#pad{width:210px;height:210px;margin:14px auto;border:3px solid #3a4152;border-radius:50%;position:relative;touch-action:none;background:#1b1f29}#knob{width:66px;height:66px;border-radius:50%;background:#ffb703;position:absolute;left:72px;top:72px;box-shadow:0 3px 8px rgba(0,0,0,.5)}.row button{background:#2a3040;color:#eee;border:1px solid #4a5468;border-radius:10px;padding:11px 13px;margin:4px;font-size:15px}.row button:active{background:#3d4a66}#st{color:#9fb4d8;font-size:13px;margin-top:8px;min-height:18px}</style></head><body><h1>RobotS3 — Điều khiển</h1><div>Kéo núm tròn: lên = tiến, xuống = lùi, trái/phải = xoay</div><div id="pad"><div id="knob"></div></div><div class="row"><button id="bWalk">Đi tới 4 bước</button><button id="bTip">Nhón chân</button><button id="bNeu">Đứng thẳng</button><button id="bStop">DỪNG</button></div><div id="st">Sẵn sàng</div><script>const pad=document.getElementById('pad'),knob=document.getElementById('knob'),st=document.getElementById('st');let vx=0,wz=0,drag=false,last=0;function show(t){st.textContent=t}function send(vx,wz){fetch('/api/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vx:vx,wz:wz})}).then(r=>r.text()).then(()=>show('vx='+vx.toFixed(2)+' wz='+wz.toFixed(2))).catch(()=>show('Mất kết nối robot'))}function setKnob(dx,dy){knob.style.left=(72+dx)+'px';knob.style.top=(72+dy)+'px'}function upd(e){const r=pad.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2;let dx=e.clientX-cx,dy=e.clientY-cy;const m=Math.max(Math.abs(dx),Math.abs(dy)),lim=72;if(m>lim){dx*=lim/m;dy*=lim/m}vx=-dy/lim;wz=dx/lim;setKnob(dx,dy);const n=Date.now();if(n-last>90){last=n;send(vx,wz)}}pad.addEventListener('pointerdown',e=>{drag=true;pad.setPointerCapture(e.pointerId);upd(e)});pad.addEventListener('pointermove',e=>{if(drag)upd(e)});function end(){if(!drag)return;drag=false;setKnob(0,0);send(0,0)}pad.addEventListener('pointerup',end);pad.addEventListener('pointercancel',end);function post(u,b){fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:b||'{}'}).then(()=>show('OK '+u)).catch(()=>show('Lỗi'))}document.getElementById('bStop').onclick=()=>post('/api/stop');document.getElementById('bTip').onclick=()=>post('/api/pose',JSON.stringify({name:'tiptoe'}));document.getElementById('bNeu').onclick=()=>post('/api/pose',JSON.stringify({name:'neutral'}));document.getElementById('bWalk').onclick=()=>post('/api/walk',JSON.stringify({dir:'fwd',steps:4}));</script></body></html>)HTML";
 void handleRemote() {
   if (needAuth()) return; server.send(200, "text/html", REMOTE_HTML); }
@@ -228,9 +284,9 @@ void handleSave() {
 }
 void handleStatus() {
   float v = readBatteryV();
-  char buf[340];
-  snprintf(buf, sizeof(buf), "{\"ip\":\"%s\",\"sta\":%s,\"demo\":%s,\"gait\":\"%s\",\"servo\":[%d,%d,%d,%d],\"batV\":%.2f,\"batPct\":%d}",
-           myIp.c_str(), staMode ? "true" : "false", demoMode ? "true" : "false", gaitStateStr().c_str(),
+  char buf[400];
+  snprintf(buf, sizeof(buf), "{\"ip\":\"%s\",\"sta\":%s,\"demo\":%s,\"gait\":\"%s\",\"motion\":\"%s\",\"servo\":[%d,%d,%d,%d],\"batV\":%.2f,\"batPct\":%d}",
+           myIp.c_str(), staMode ? "true" : "false", demoMode ? "true" : "false", gaitStateStr().c_str(), motion.active ? motion.name.c_str() : "-",
            servoUs[0], servoUs[1], servoUs[2], servoUs[3], v, batteryPct(v));
   server.send(200, "application/json", buf);
 }
@@ -318,6 +374,7 @@ void setupWiFiAndServer() {
   server.on("/api/pose", HTTP_POST, handlePose);
   server.on("/api/stop", HTTP_POST, handleStop);
   server.on("/api/stream", HTTP_POST, handleStream);
+  server.on("/api/motion", HTTP_POST, handleMotion);
   server.begin();
 }
 void setup() {
@@ -337,7 +394,8 @@ void loop() {
   if (dt < 0) dt = 0; if (dt > 0.1f) dt = 0.1f;
   server.handleClient();
   if (gait.stream && gait.active && now - lastStreamMs > 350) { gait.stopping = true; gait.ampTarget = 0.0f; }
-  if (gait.active) gaitUpdate(dt);
+  if (motion.active) motionUpdate(dt);
+  else if (gait.active) gaitUpdate(dt);
   else if (poseAnim.active) poseUpdate(dt);
   else if (demoMode) {
     static float ph = 0.0f;
