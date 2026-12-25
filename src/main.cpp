@@ -46,7 +46,7 @@ unsigned long lastStreamMs = 0;
 unsigned long exprFlashUntil = 0;
 int exprFlash = 0;
 String modeStr = "idle";
-const char* FW_VERSION = "1.0.1";
+const char* FW_VERSION = "1.0.2";
 const float ASYM_FWD = 0.02f;   // hieu chuan sine-asym: di tien
 const float ASYM_BWD = -0.12f;  // di lui
 const char* OTA_MANIFEST_URL = "https://futranbg.github.io/esp32s3-robot-fw/manifest.json";
@@ -261,8 +261,8 @@ void oledFace() {
   unsigned long now = millis();
   if (relaxed) mode = 2;
   else if (now < exprFlashUntil) mode = (exprFlash == 1) ? 4 : 3;
-  else if (gait.active || poseAnim.active || partyActive) mode = 1;
-  else if (!demoMode && lastCmdMs > 0 && now - lastCmdMs > 20000) mode = 2;
+  else if (gait.active || poseAnim.active || motion.active || partyActive) mode = 1;
+  else if (!demoMode && lastCmdMs > 0 && now - lastCmdMs >= RELAX_IDLE_MS) mode = 2;
   bool blink = (mode == 0 || mode == 1) && ((now % 3200) < 130);
   u8g2.clearBuffer();
   drawEye(38, mode, blink);
