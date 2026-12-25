@@ -47,3 +47,10 @@ danh sách 19 tên face API.
 
 1 link không cho góc tới (AoA) hay khoảng cách; mọi thứ trên UI là biên độ theo
 thời gian. Muốn có hướng cần Hướng 2 (thêm 2–3 node ESP32-S3) hoặc mảng anten/SDR.
+
+## fw1.2.1 fixes
+
+- Waterfall color scale now +/-35% full scale (was +/-100%) so normal per-bin jitter stays dim instead of looking like constant motion; label shows full scale.
+- OLED watch face: glance +/-3.8 px at ~1.4 s period, blink 230 ms every 1.9 s; also shows a 1.2 s glance when metric briefly crosses the effective threshold even before motion latches (GET /api/radar adds glance:true). Still expression only; never writes servos.
+- Web page shows MẮT OLED state (ĐANG NGÓ + CHỚP / ĐANG NGÓ (ĐỈNH NGẮN) / BÌNH THƯỜNG / NGHỈ khi robot chạy).
+- Note: waterfall color shows bin amplitude jitter, not direction; a colorful waterfall is NOT by itself a motion trigger. Motion needs 2 consecutive FSM samples above max(thr, 3*baseline); present then holds 15 s.

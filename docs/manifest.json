@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 — fw1.2.0 Wi-Fi CSI radar 1-link + 32-bin waterfall + watch OLED face",
-  "version": "1.2.0",
+  "name": "Robot ESP32-S3 — fw1.2.1 Wi-Fi CSI radar 1-link + clearer watch face + tuned waterfall",
+  "version": "1.2.1",
   "new_install_prompt_erase": false,
   "builds": [
     {

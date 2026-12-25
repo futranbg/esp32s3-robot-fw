@@ -29,6 +29,7 @@ static bool s_prevValid = false;
 static volatile float s_binBase[CSI_RADAR_BINS];
 static volatile int8_t s_binDelta[CSI_RADAR_BINS];
 static volatile uint32_t s_radarSeq = 0;
+static volatile uint32_t s_glanceUntilMs = 0;
 static float s_binSum[CSI_RADAR_BINS];
 static uint16_t s_binCnt[CSI_RADAR_BINS];
 static uint32_t s_highCount = 0;
@@ -179,6 +180,7 @@ void csiSenseSetBusy(bool busy) {
     s_ignoreUntilMs = 0;
     s_motion = false;
     s_present = false;
+    s_glanceUntilMs = 0;
     if (s_calibrating) s_calibrating = false;
   } else {
     s_ignoreUntilMs = millis() + 2000;
@@ -222,6 +224,7 @@ void csiSenseLoop() {
       s_calibrating = false;
       s_motion = false;
       s_present = false;
+      s_glanceUntilMs = 0;
       s_highCount = 0;
       s_lowCount = 0;
       s_prevValid = false;
@@ -241,6 +244,7 @@ void csiSenseLoop() {
   if (bfloor > thrEff) thrEff = bfloor;
   float m = s_metric;
   if (m > thrEff) {
+    s_glanceUntilMs = now + 1200UL;
     s_lowCount = 0;
     if (s_highCount < 1000) s_highCount++;
     if (s_highCount >= 2) s_motion = true;
@@ -272,6 +276,7 @@ void csiSenseSetEnabled(bool en) {
     s_motion = false;
     s_present = false;
     s_calibrating = false;
+    s_glanceUntilMs = 0;
     for (int g = 0; g < CSI_RADAR_BINS; g++) s_binDelta[g] = 0;
   }
   s_prevValid = false;
@@ -319,6 +324,7 @@ String csiSenseJson() {
   bool present = s_present;
   bool motion = s_motion;
   bool calib = s_calibrating;
+  bool glance = csiSenseGlance();
   uint32_t now = millis();
   uint32_t age = s_lastSampleMs ? (now - s_lastSampleMs) : 0;
   bool ready = en && s_samples >= 5 && s_lastSampleMs != 0 && age < 1000;
@@ -334,12 +340,17 @@ String csiSenseJson() {
   return String(buf);
 }
 
+bool csiSenseGlance() {
+  if (!s_enabled || s_busy || s_calibrating) return false;
+  return s_glanceUntilMs != 0 && (int32_t)(millis() - s_glanceUntilMs) < 0;
+}
 String csiRadarJson() {
   bool en = s_enabled;
   bool busy = s_busy;
   bool present = s_present;
   bool motion = s_motion;
   bool calib = s_calibrating;
+  bool glance = csiSenseGlance();
   uint32_t now = millis();
   uint32_t age = s_lastSampleMs ? (now - s_lastSampleMs) : 0;
   bool ready = en && s_samples >= 5 && s_lastSampleMs != 0 && age < 1000;
@@ -351,14 +362,14 @@ String csiRadarJson() {
     uint32_t s2 = s_radarSeq;
     if (s1 == s2 && !(s2 & 1U)) break;
   }
-  char h[280];
+  char h[320];
   snprintf(h, sizeof(h),
-    "{\"ok\":true,\"ts\":%lu,\"enabled\":%s,\"ready\":%s,\"busy\":%s,\"metric\":%.4f,\"baseline\":%.4f,\"thr\":%.4f,\"present\":%s,\"motion\":%s,\"samples\":%lu,\"age_ms\":%lu,\"calib\":%s,\"bins\":%d,\"delta\":[",
+    "{\"ok\":true,\"ts\":%lu,\"enabled\":%s,\"ready\":%s,\"busy\":%s,\"metric\":%.4f,\"baseline\":%.4f,\"thr\":%.4f,\"present\":%s,\"motion\":%s,\"samples\":%lu,\"age_ms\":%lu,\"calib\":%s,\"glance\":%s,\"bins\":%d,\"delta\":[",
     (unsigned long)now, en ? "true" : "false", ready ? "true" : "false", busy ? "true" : "false",
     (double)s_metric, (double)s_baseline, (double)s_thr, present ? "true" : "false", motion ? "true" : "false",
-    (unsigned long)s_samples, (unsigned long)age, calib ? "true" : "false", CSI_RADAR_BINS);
+    (unsigned long)s_samples, (unsigned long)age, calib ? "true" : "false", glance ? "true" : "false", CSI_RADAR_BINS);
   String out(h);
-  out.reserve(460);
+  out.reserve(500);
   for (int i = 0; i < CSI_RADAR_BINS; i++) {
     if (i) out += ',';
     out += String((int)d[i]);

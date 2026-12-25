@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw1.2.0 (fw1.1.1 + radar CSI 1-link /radar + 32-bin delta + OLED watch eyes) — gait onboard + stream RC + remote web + OLED
+// Robot ESP32-S3 fw1.2.1 (fw1.2.0 + clearer watch face + glance on threshold peak + tuned radar UI) — gait onboard + stream RC + remote web + OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -68,7 +68,7 @@ unsigned long wifiUpSince = 0;
 int manualFace = -1;
 unsigned long manualFaceUntil = 0;
 String modeStr = "idle";
-const char* FW_VERSION = "1.2.0";
+const char* FW_VERSION = "1.2.1";
 const float ASYM_FWD = 0.02f;   // hieu chuan sine-asym: di tien
 const float ASYM_BWD = -0.12f;  // di lui
 const float MOTION_SPEED_US = 800.0f; // us/giay: toc do co dinh khi phat motion JSON (bo qua timestamp)
@@ -465,8 +465,8 @@ void drawFace(FaceId f, unsigned long now) {
       iconLove(106, 45);
       break;
     case FACE_WATCH: {
-      int wlook = (int)(sinf((float)now / 260.0f) * 3.5f);
-      bool wblink = ((now + 700UL) % 2800UL) < 140UL;
+      int wlook = (int)(sinf((float)now / 220.0f) * 3.8f);
+      bool wblink = ((now + 500UL) % 1900UL) < 230UL;
       if (wblink) { eyeLine(lx, ey, 8); eyeLine(rx, ey, 8); }
       else { eyeOpen(lx, ey, 8, 9, wlook, true); eyeOpen(rx, ey, 8, 9, wlook, true); }
       mouthSmile(64, 44, 10, 4);
@@ -538,7 +538,7 @@ void oledFace() {
   else {
     if (manualFace >= 0) manualFace = -1;
     bool robotBusy = gait.active || motion.active || seqActive || poseAnim.active || partyActive || nb.active || otaBusy || otaPending || (demoMode && !relaxed);
-    bool csiWatch = csiSenseEnabled() && !robotBusy && (csiSensePresent() || csiSenseMotion());
+    bool csiWatch = csiSenseEnabled() && !robotBusy && (csiSensePresent() || csiSenseMotion() || csiSenseGlance());
     if (csiWatch) fid = FACE_WATCH;
     else if (relaxed) fid = FACE_CALM;
     else if (partyActive) fid = FACE_CRAZY;
