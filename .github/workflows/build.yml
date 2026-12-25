@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
     paths-ignore: ['docs/fw/**']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 jobs:
   build:
@@ -21,6 +23,7 @@ jobs:
       - name: Build firmware
         run: pio run -e esp32-s3-devkitc-1
       - name: Collect bins
+        if: github.event_name != 'pull_request'
         run: |
           mkdir -p dist docs/fw
           cp .pio/build/esp32-s3-devkitc-1/bootloader.bin dist/
@@ -28,12 +31,14 @@ jobs:
           cp .pio/build/esp32-s3-devkitc-1/firmware.bin dist/
           cp dist/*.bin docs/fw/
       - name: Commit bins for web flasher
+        if: github.event_name != 'pull_request'
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           git add docs/fw
           if git diff --cached --quiet; then echo 'no bin changes'; else git commit -m "ci: firmware bins run ${{ github.run_number }}" && git push; fi
       - name: Publish release
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: fw-run${{ github.run_number }}
