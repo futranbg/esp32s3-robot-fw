@@ -6,6 +6,7 @@
 #include "ping/ping_sock.h"
 
 #define CSI_MAX_SC 128
+#define CSI_RADAR_BINS 32
 
 static Preferences s_prefs;
 static bool s_started = false;
@@ -25,6 +26,11 @@ static uint8_t s_peerMac[6] = {0};
 static float s_prevAmp[CSI_MAX_SC];
 static int s_prevPairs = 0;
 static bool s_prevValid = false;
+static volatile float s_binBase[CSI_RADAR_BINS];
+static volatile int8_t s_binDelta[CSI_RADAR_BINS];
+static volatile uint32_t s_radarSeq = 0;
+static float s_binSum[CSI_RADAR_BINS];
+static uint16_t s_binCnt[CSI_RADAR_BINS];
 static uint32_t s_highCount = 0;
 static uint32_t s_lowCount = 0;
 static uint32_t s_lastFsmSample = 0;
@@ -50,11 +56,15 @@ static void csiCb(void *ctx, wifi_csi_info_t *info) {
   if (s_prevValid && pairs != s_prevPairs) s_prevValid = false;
   float sumA = 0.0f;
   float dSum = 0.0f;
+  for (int g = 0; g < CSI_RADAR_BINS; g++) { s_binSum[g] = 0.0f; s_binCnt[g] = 0; }
   for (int k = 0; k < pairs; k++) {
     int8_t i8 = info->buf[skip + 2 * k];
     int8_t q8 = info->buf[skip + 2 * k + 1];
     float a = sqrtf((float)i8 * (float)i8 + (float)q8 * (float)q8);
     sumA += a;
+    int g = (k * CSI_RADAR_BINS) / pairs;
+    if (g >= CSI_RADAR_BINS) g = CSI_RADAR_BINS - 1;
+    s_binSum[g] += a; s_binCnt[g]++;
     if (s_prevValid && k < s_prevPairs) dSum += fabsf(a - s_prevAmp[k]);
     s_prevAmp[k] = a;
   }
@@ -66,6 +76,26 @@ static void csiCb(void *ctx, wifi_csi_info_t *info) {
   s_metric = 0.7f * s_metric + 0.3f * raw;
   s_samples = s_samples + 1;
   s_lastSampleMs = millis();
+  s_radarSeq = s_radarSeq + 1;
+  for (int g = 0; g < CSI_RADAR_BINS; g++) {
+    if (s_binCnt[g] == 0) { s_binDelta[g] = 0; continue; }
+    float amp = s_binSum[g] / (float)s_binCnt[g];
+    float base = s_binBase[g];
+    if (base <= 0.01f) {
+      s_binBase[g] = amp;
+      s_binDelta[g] = 0;
+    } else {
+      float d = 100.0f * (amp / base - 1.0f);
+      if (d > 100.0f) d = 100.0f;
+      if (d < -100.0f) d = -100.0f;
+      s_binDelta[g] = (int8_t)lroundf(d);
+      if (!s_present) {
+        float rate = s_calibrating ? 0.10f : 0.02f;
+        s_binBase[g] = base + rate * (amp - base);
+      }
+    }
+  }
+  s_radarSeq = s_radarSeq + 1;
 }
 
 static void startPing() {
@@ -105,6 +135,9 @@ void csiSenseBegin() {
   uint8_t *bssid = WiFi.BSSID();
   if (bssid) memcpy(s_peerMac, bssid, 6);
   memset(s_prevAmp, 0, sizeof(s_prevAmp));
+  memset((void*)s_binBase, 0, sizeof(s_binBase));
+  memset((void*)s_binDelta, 0, sizeof(s_binDelta));
+  s_radarSeq = 0;
   s_prevPairs = 0;
   s_prevValid = false;
   s_samples = 0;
@@ -144,6 +177,8 @@ void csiSenseSetBusy(bool busy) {
   s_lowCount = 0;
   if (busy) {
     s_ignoreUntilMs = 0;
+    s_motion = false;
+    s_present = false;
     if (s_calibrating) s_calibrating = false;
   } else {
     s_ignoreUntilMs = millis() + 2000;
@@ -237,6 +272,7 @@ void csiSenseSetEnabled(bool en) {
     s_motion = false;
     s_present = false;
     s_calibrating = false;
+    for (int g = 0; g < CSI_RADAR_BINS; g++) s_binDelta[g] = 0;
   }
   s_prevValid = false;
   s_highCount = 0;
@@ -296,4 +332,37 @@ String csiSenseJson() {
            (double)s_metric, (double)s_baseline, (double)s_thr, (unsigned long)s_holdMs,
            (unsigned long)s_samples, (unsigned long)age, calib ? "true" : "false", peer);
   return String(buf);
+}
+
+String csiRadarJson() {
+  bool en = s_enabled;
+  bool busy = s_busy;
+  bool present = s_present;
+  bool motion = s_motion;
+  bool calib = s_calibrating;
+  uint32_t now = millis();
+  uint32_t age = s_lastSampleMs ? (now - s_lastSampleMs) : 0;
+  bool ready = en && s_samples >= 5 && s_lastSampleMs != 0 && age < 1000;
+  int8_t d[CSI_RADAR_BINS];
+  for (int t = 0; t < 4; t++) {
+    uint32_t s1 = s_radarSeq;
+    if (s1 & 1U) { delay(1); continue; }
+    for (int i = 0; i < CSI_RADAR_BINS; i++) d[i] = s_binDelta[i];
+    uint32_t s2 = s_radarSeq;
+    if (s1 == s2 && !(s2 & 1U)) break;
+  }
+  char h[280];
+  snprintf(h, sizeof(h),
+    "{\"ok\":true,\"ts\":%lu,\"enabled\":%s,\"ready\":%s,\"busy\":%s,\"metric\":%.4f,\"baseline\":%.4f,\"thr\":%.4f,\"present\":%s,\"motion\":%s,\"samples\":%lu,\"age_ms\":%lu,\"calib\":%s,\"bins\":%d,\"delta\":[",
+    (unsigned long)now, en ? "true" : "false", ready ? "true" : "false", busy ? "true" : "false",
+    (double)s_metric, (double)s_baseline, (double)s_thr, present ? "true" : "false", motion ? "true" : "false",
+    (unsigned long)s_samples, (unsigned long)age, calib ? "true" : "false", CSI_RADAR_BINS);
+  String out(h);
+  out.reserve(460);
+  for (int i = 0; i < CSI_RADAR_BINS; i++) {
+    if (i) out += ',';
+    out += String((int)d[i]);
+  }
+  out += "]}";
+  return out;
 }

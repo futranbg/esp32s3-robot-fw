@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 — fw1.1.1 Wi-Fi CSI sensing + WebSocket push + token auth + 1.2x OLED face + embedded 11-motion library",
-  "version": "1.1.1",
+  "name": "Robot ESP32-S3 — fw1.2.0 Wi-Fi CSI radar 1-link + 32-bin waterfall + watch OLED face",
+  "version": "1.2.0",
   "new_install_prompt_erase": false,
   "builds": [
     {
