@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw0.9 (direct Google STT /api/stt /api/listen) — gait onboard + stream RC + remote web tren robot + bieu cam OLED
+// Robot ESP32-S3 fw1.0 (OTA auto + mode relax/party/ota + moi action bat dau 1500x4 + direct Google STT) — gait onboard + stream RC + remote web + OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -14,6 +14,8 @@
 #include <WiFiClient.h>
 #include <HTTPClient.h>
 #include <ESP_I2S.h>
+#include <WiFiClientSecure.h>
+#include <Update.h>
 
 const int servoPins[4] = {4, 5, 6, 7};
 const int PWM_FREQ = 50;
@@ -43,6 +45,17 @@ const unsigned long RELAX_IDLE_MS = 60000UL;
 unsigned long lastStreamMs = 0;
 unsigned long exprFlashUntil = 0;
 int exprFlash = 0;
+String modeStr = "idle";
+const char* FW_VERSION = "1.0.0";
+const char* OTA_MANIFEST_URL = "https://futranbg.github.io/esp32s3-robot-fw/manifest.json";
+const char* OTA_FIRMWARE_URL = "https://futranbg.github.io/esp32s3-robot-fw/fw/firmware.bin";
+bool partyActive = false;
+float partyT = 0.0f;
+bool otaBusy = false;
+int otaPct = 0;
+String otaMsg = "";
+bool otaPending = false;
+bool otaForceReq = false;
 
 const float STEP_DUR = 0.55f;
 const float AMP_US = 235.0f;
@@ -71,6 +84,17 @@ struct Motion {
   String name = "-";
   std::vector<MFrame> fr;
 } motion;
+// ---- Che do hoat dong + moi action bat dau bang 1500,1500,1500,1500 ----
+enum ActionKind { ACT_NONE=0, ACT_GAIT, ACT_POSE, ACT_MOTION, ACT_PARTY, ACT_RELAX, ACT_OTA };
+struct NeutralBlend {
+  bool active=false; float t=0; float dur=0.35f;
+  int from[4] = {1500,1500,1500,1500};
+  ActionKind next = ACT_NONE;
+  bool otaForce = false;
+  int pDir=1, pTurn=0, pSteps=4; bool pStream=false;
+  float pStepDur=STEP_DUR, pAmp=AMP_US, pTurnMix=1.0f;
+  int pPose[4] = {1500,1500,1500,1500};
+} nb;
 
 int usToDuty(int us) {
   long d = (long)us * 16384L / 20000L;
@@ -89,6 +113,7 @@ void relaxServos() {
 void wakeFromRelax() {
   if (!relaxed) return;
   relaxed = false;
+  if (modeStr == "relax") modeStr = "idle";
   for (int i = 0; i < 4; i++) ledcWrite(servoPins[i], usToDuty(1500));
   servoUs[0] = servoUs[1] = servoUs[2] = servoUs[3] = 1500;
 }
@@ -121,15 +146,15 @@ float extractFloat(const String& j, const char* key, float def) {
   int c = j.indexOf(':', p + pat.length()); if (c < 0) return def;
   return j.substring(c + 1).toFloat();
 }
-void cancelGait() { gait.active = false; gait.stopping = false; gait.stream = false; poseAnim.active = false; motion.active = false; }
-void startGait(int dir, int turn, int steps) {
+void cancelGait() { gait.active = false; gait.stopping = false; gait.stream = false; poseAnim.active = false; motion.active = false; partyActive = false; nb.active = false; nb.next = ACT_NONE; }
+void activateGaitNow(int dir, int turn, int steps, bool stream, float stepDur, float ampTarget, float turnMix) {
   demoMode = false; touchCmd();
   poseAnim.active = false;
-  gait.stream = false;
-  gait.dir = dir; gait.turn = turn; gait.turnMix = 1.0f;
-  gait.stepDur = STEP_DUR;
+  gait.dir = dir; gait.turn = turn; gait.turnMix = turnMix;
+  gait.stepDur = stepDur;
   gait.totalSteps = max(1, steps);
-  gait.phase = 0.0f; gait.ampTarget = AMP_US; gait.stopping = false; gait.active = true;
+  gait.phase = 0.0f; gait.amp = 0.0f; gait.ampTarget = ampTarget;
+  gait.stopping = false; gait.stream = stream; gait.active = true;
 }
 void gaitEnd() {
   if (gait.turn != 0) { exprFlash = 2; exprFlashUntil = millis() + 1600; }
@@ -217,11 +242,23 @@ void oledFace() {
     u8g2.drawStr(0, 60, "Remote: /remote");
     u8g2.sendBuffer(); return;
   }
+  if (otaBusy) {
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_6x10_tf);
+    u8g2.drawStr(28, 14, "OTA UPDATE");
+    char ob[36]; snprintf(ob, sizeof(ob), "%d%% %s", otaPct, otaMsg.c_str());
+    u8g2.drawStr(0, 30, ob);
+    u8g2.drawFrame(6, 40, 116, 12);
+    int ow = (int)(112L * otaPct / 100);
+    if (ow > 0) u8g2.drawBox(8, 42, ow, 8);
+    u8g2.drawStr(0, 62, FW_VERSION);
+    u8g2.sendBuffer(); return;
+  }
   int mode = 0;
   unsigned long now = millis();
   if (relaxed) mode = 2;
   else if (now < exprFlashUntil) mode = (exprFlash == 1) ? 4 : 3;
-  else if (gait.active || poseAnim.active) mode = 1;
+  else if (gait.active || poseAnim.active || partyActive) mode = 1;
   else if (!demoMode && lastCmdMs > 0 && now - lastCmdMs > 20000) mode = 2;
   bool blink = (mode == 0 || mode == 1) && ((now % 3200) < 130);
   u8g2.clearBuffer();
@@ -234,6 +271,144 @@ void oledFace() {
   snprintf(buf, sizeof(buf), "%s %.1fV %d%%", myIp.c_str(), v, batteryPct(v));
   u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(0, 62, buf);
   u8g2.sendBuffer();
+}
+// ---- OTA auto qua GitHub Pages: doc manifest.json (version), tai fw/firmware.bin qua HTTPS ----
+bool parseVer(const String& s, int v[3]) {
+  int a=0,b=0,c=0;
+  int n = sscanf(s.c_str(), "%d.%d.%d", &a, &b, &c);
+  if (n == 3) { v[0]=a; v[1]=b; v[2]=c; return true; }
+  if (n == 2) { v[0]=a; v[1]=b; v[2]=0; return true; }
+  if (n == 1) { v[0]=a; v[1]=0; v[2]=0; return true; }
+  return false;
+}
+bool isNewerVersion(const String& remote, const String& cur) {
+  int r[3], c[3];
+  if (!parseVer(remote, r) || !parseVer(cur, c)) return false;
+  for (int i = 0; i < 3; i++) { if (r[i] != c[i]) return r[i] > c[i]; }
+  return false;
+}
+bool fetchRemoteVersion(String& out) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  WiFiClientSecure client; client.setInsecure(); client.setTimeout(10);
+  HTTPClient http; http.setTimeout(10000); http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  if (!http.begin(client, OTA_MANIFEST_URL)) return false;
+  int code = http.GET();
+  bool ok = false;
+  if (code == HTTP_CODE_OK) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString())) {
+      out = doc["version"] | "";
+      ok = out.length() > 0;
+    }
+  }
+  http.end(); client.stop();
+  return ok;
+}
+bool doOtaDownload(const String& remoteVer) {
+  WiFiClientSecure client; client.setInsecure(); client.setTimeout(15);
+  HTTPClient http; http.setTimeout(20000); http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  if (!http.begin(client, OTA_FIRMWARE_URL)) { otaMsg = "http_begin"; return false; }
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) { otaMsg = String("http_") + code; http.end(); return false; }
+  int len = http.getSize();
+  if (len <= 0 || len > 3600000) { otaMsg = "bad_size"; http.end(); return false; }
+  if (!Update.begin((size_t)len)) { otaMsg = "update_begin"; http.end(); return false; }
+  WiFiClient* stream = http.getStreamPtr();
+  uint8_t buf[2048];
+  int written = 0; unsigned long lastMs = millis();
+  while (written < len) {
+    size_t avail = stream->available();
+    if (avail > 0) {
+      size_t want = avail < sizeof(buf) ? avail : sizeof(buf);
+      int r = stream->readBytes(buf, want);
+      if (r > 0) {
+        if (Update.write(buf, r) != (size_t)r) { otaMsg = "flash_write"; Update.abort(); http.end(); return false; }
+        written += r; otaPct = (int)(100L * written / len); lastMs = millis();
+        if ((written & 0x7FFF) < 2048) oledFace();
+      }
+    } else if (millis() - lastMs > 15000) {
+      otaMsg = "timeout"; Update.abort(); http.end(); return false;
+    } else delay(1);
+  }
+  http.end();
+  if (written != len) { otaMsg = "short_read"; Update.abort(); return false; }
+  if (!Update.end(true)) { otaMsg = "update_end"; Update.abort(); return false; }
+  otaMsg = "reboot"; otaPct = 100;
+  Serial.printf("[ota] updated to %s OK, rebooting\n", remoteVer.c_str());
+  oledFace(); delay(600); ESP.restart();
+  return true;
+}
+void runOtaCheckAndUpdate(bool force) {
+  otaBusy = true; otaPct = 0; otaMsg = "check";
+  delay(50); oledFace();
+  String rv; bool ok = false;
+  if (!fetchRemoteVersion(rv)) otaMsg = "manifest_err";
+  else if (!force && !isNewerVersion(rv, FW_VERSION)) otaMsg = "up_to_date";
+  else { otaMsg = "download"; oledFace(); ok = doOtaDownload(rv); }
+  if (!ok) {
+    Serial.printf("[ota] fail: %s (remote=%s, cur=%s)\n", otaMsg.c_str(), rv.c_str(), FW_VERSION);
+    otaBusy = false; otaPct = 0; modeStr = "idle";
+    delay(1200); oledFace();
+  }
+}
+// ---- Action scheduler: moi action di ve 1500,1500,1500,1500 truoc khi bat dau ----
+void dispatchNeutral() {
+  ActionKind k = nb.next; nb.next = ACT_NONE;
+  if (k == ACT_GAIT) {
+    activateGaitNow(nb.pDir, nb.pTurn, nb.pSteps, nb.pStream, nb.pStepDur,
+                    nb.pStream ? nb.pAmp : AMP_US, nb.pTurnMix);
+    modeStr = "idle";
+  } else if (k == ACT_POSE) {
+    for (int i = 0; i < 4; i++) { poseAnim.from[i] = 1500; poseAnim.to[i] = nb.pPose[i]; }
+    poseAnim.t = 0; poseAnim.active = true; demoMode = false; modeStr = "idle";
+  } else if (k == ACT_MOTION) {
+    if (motion.fr.size() >= 2) { motion.t = 0; motion.loopsDone = 0; motion.active = true; demoMode = false; }
+    modeStr = "idle";
+  } else if (k == ACT_PARTY) {
+    partyActive = true; partyT = 0.0f; demoMode = false; relaxed = false; modeStr = "party";
+  } else if (k == ACT_RELAX) {
+    relaxServos(); demoMode = false; modeStr = "relax";
+  } else if (k == ACT_OTA) {
+    relaxServos(); demoMode = false; otaForceReq = nb.otaForce; otaPending = true; modeStr = "ota";
+  }
+}
+void neutralUpdate(float dt) {
+  if (!nb.active) return;
+  nb.t += dt / nb.dur;
+  float t = min(1.0f, nb.t);
+  float e = t * t * (3.0f - 2.0f * t);
+  for (int i = 0; i < 4; i++) applyUs(i, nb.from[i] + (int)((1500 - nb.from[i]) * e));
+  if (t >= 1.0f) {
+    nb.active = false;
+    for (int i = 0; i < 4; i++) applyUs(i, 1500);
+    dispatchNeutral();
+  }
+}
+void requestNeutral(ActionKind k, bool otaForce=false) {
+  gait.active = false; gait.stopping = false; gait.stream = false;
+  poseAnim.active = false; motion.active = false; partyActive = false;
+  if (relaxed) wakeFromRelax();
+  for (int i = 0; i < 4; i++) nb.from[i] = servoUs[i];
+  nb.t = 0.0f; nb.dur = 0.35f; nb.next = k; nb.otaForce = otaForce; nb.active = true;
+  demoMode = false; touchCmd();
+}
+void scheduleGait(int dir, int turn, int steps) {
+  requestNeutral(ACT_GAIT);
+  nb.pDir = dir; nb.pTurn = turn; nb.pSteps = steps; nb.pStream = false;
+  nb.pStepDur = STEP_DUR; nb.pAmp = AMP_US; nb.pTurnMix = 1.0f;
+  modeStr = "idle";
+}
+void schedulePose(const int tg[4]) {
+  requestNeutral(ACT_POSE);
+  for (int i = 0; i < 4; i++) nb.pPose[i] = tg[i];
+  modeStr = "idle";
+}
+void partyUpdate(float dt) {
+  partyT += dt;
+  float s = 0.5f - 0.5f * cosf(2.0f * PI * partyT / 0.5f);
+  applyUs(0, 1500); applyUs(1, 1500);
+  applyUs(2, 1500 + (int)(500.0f * s));
+  applyUs(3, 1500 - (int)(500.0f * s));
 }
 void motionUpdate(float dt) {
   if (!motion.active || motion.fr.empty()) return;
@@ -275,13 +450,13 @@ void handleMotion() {
   motion.name = doc["name"] | String("motion");
   motion.loops = doc["loop"] | 0;
   motion.dur = motion.fr.back().t;
-  motion.t = 0; motion.loopsDone = 0; motion.active = true;
-  demoMode = false; gait.active = false; poseAnim.active = false; touchCmd();
+  motion.t = 0; motion.loopsDone = 0; motion.active = false;
+  requestNeutral(ACT_MOTION);
   char buf[120];
   snprintf(buf, sizeof(buf), "{\"ok\":true,\"frames\":%d,\"dur\":%.2f}", motion.fr.size(), motion.dur);
   server.send(200, "application/json", buf);
 }
-const char REMOTE_HTML[] = R"HTML(<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>RobotS3 Remote</title><style>body{font-family:system-ui,sans-serif;background:#14161c;color:#eee;text-align:center;margin:0;padding:14px}h1{font-size:19px;margin:6px 0}#pad{width:210px;height:210px;margin:14px auto;border:3px solid #3a4152;border-radius:50%;position:relative;touch-action:none;background:#1b1f29}#knob{width:66px;height:66px;border-radius:50%;background:#ffb703;position:absolute;left:72px;top:72px;box-shadow:0 3px 8px rgba(0,0,0,.5)}.row button{background:#2a3040;color:#eee;border:1px solid #4a5468;border-radius:10px;padding:11px 13px;margin:4px;font-size:15px}.row button:active{background:#3d4a66}#st{color:#9fb4d8;font-size:13px;margin-top:8px;min-height:18px}</style></head><body><h1>RobotS3 — Điều khiển</h1><div>Kéo núm tròn: lên = tiến, xuống = lùi, trái/phải = xoay</div><div id="pad"><div id="knob"></div></div><div class="row"><button id="bWalk">Đi tới 4 bước</button><button id="bTip">Nhón chân</button><button id="bNeu">Đứng thẳng</button><button id="bStop">DỪNG</button></div><div id="st">Sẵn sàng</div><script>const pad=document.getElementById('pad'),knob=document.getElementById('knob'),st=document.getElementById('st');let vx=0,wz=0,drag=false,last=0;function show(t){st.textContent=t}function send(vx,wz){fetch('/api/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vx:vx,wz:wz})}).then(r=>r.text()).then(()=>show('vx='+vx.toFixed(2)+' wz='+wz.toFixed(2))).catch(()=>show('Mất kết nối robot'))}function setKnob(dx,dy){knob.style.left=(72+dx)+'px';knob.style.top=(72+dy)+'px'}function upd(e){const r=pad.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2;let dx=e.clientX-cx,dy=e.clientY-cy;const m=Math.max(Math.abs(dx),Math.abs(dy)),lim=72;if(m>lim){dx*=lim/m;dy*=lim/m}vx=-dy/lim;wz=dx/lim;setKnob(dx,dy);const n=Date.now();if(n-last>90){last=n;send(vx,wz)}}pad.addEventListener('pointerdown',e=>{drag=true;pad.setPointerCapture(e.pointerId);upd(e)});pad.addEventListener('pointermove',e=>{if(drag)upd(e)});function end(){if(!drag)return;drag=false;setKnob(0,0);send(0,0)}pad.addEventListener('pointerup',end);pad.addEventListener('pointercancel',end);function post(u,b){fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:b||'{}'}).then(()=>show('OK '+u)).catch(()=>show('Lỗi'))}document.getElementById('bStop').onclick=()=>post('/api/stop');document.getElementById('bTip').onclick=()=>post('/api/pose',JSON.stringify({name:'tiptoe'}));document.getElementById('bNeu').onclick=()=>post('/api/pose',JSON.stringify({name:'neutral'}));document.getElementById('bWalk').onclick=()=>post('/api/walk',JSON.stringify({dir:'fwd',steps:4}));</script></body></html>)HTML";
+const char REMOTE_HTML[] = R"HTML(<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>RobotS3 Remote</title><style>body{font-family:system-ui,sans-serif;background:#14161c;color:#eee;text-align:center;margin:0;padding:14px}h1{font-size:19px;margin:6px 0}#pad{width:210px;height:210px;margin:14px auto;border:3px solid #3a4152;border-radius:50%;position:relative;touch-action:none;background:#1b1f29}#knob{width:66px;height:66px;border-radius:50%;background:#ffb703;position:absolute;left:72px;top:72px;box-shadow:0 3px 8px rgba(0,0,0,.5)}.row button{background:#2a3040;color:#eee;border:1px solid #4a5468;border-radius:10px;padding:11px 13px;margin:4px;font-size:15px}.row button:active{background:#3d4a66}#st{color:#9fb4d8;font-size:13px;margin-top:8px;min-height:18px}</style></head><body><h1>RobotS3 — Điều khiển</h1><div>Kéo núm tròn: lên = tiến, xuống = lùi, trái/phải = xoay</div><div id="pad"><div id="knob"></div></div><div class="row"><button id="bWalk">Đi tới 4 bước</button><button id="bTip">Nhón chân</button><button id="bNeu">Đứng thẳng</button><button id="bStop">DỪNG</button></div><div class="row"><button id="bParty">Party</button><button id="bRelax">Relax</button><button id="bOta">OTA</button></div><div id="st">Sẵn sàng</div><script>const pad=document.getElementById('pad'),knob=document.getElementById('knob'),st=document.getElementById('st');let vx=0,wz=0,drag=false,last=0;function show(t){st.textContent=t}function send(vx,wz){fetch('/api/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vx:vx,wz:wz})}).then(r=>r.text()).then(()=>show('vx='+vx.toFixed(2)+' wz='+wz.toFixed(2))).catch(()=>show('Mất kết nối robot'))}function setKnob(dx,dy){knob.style.left=(72+dx)+'px';knob.style.top=(72+dy)+'px'}function upd(e){const r=pad.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2;let dx=e.clientX-cx,dy=e.clientY-cy;const m=Math.max(Math.abs(dx),Math.abs(dy)),lim=72;if(m>lim){dx*=lim/m;dy*=lim/m}vx=-dy/lim;wz=dx/lim;setKnob(dx,dy);const n=Date.now();if(n-last>90){last=n;send(vx,wz)}}pad.addEventListener('pointerdown',e=>{drag=true;pad.setPointerCapture(e.pointerId);upd(e)});pad.addEventListener('pointermove',e=>{if(drag)upd(e)});function end(){if(!drag)return;drag=false;setKnob(0,0);send(0,0)}pad.addEventListener('pointerup',end);pad.addEventListener('pointercancel',end);function post(u,b){fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:b||'{}'}).then(()=>show('OK '+u)).catch(()=>show('Lỗi'))}document.getElementById('bStop').onclick=()=>post('/api/stop');document.getElementById('bTip').onclick=()=>post('/api/pose',JSON.stringify({name:'tiptoe'}));document.getElementById('bNeu').onclick=()=>post('/api/pose',JSON.stringify({name:'neutral'}));document.getElementById('bWalk').onclick=()=>post('/api/walk',JSON.stringify({dir:'fwd',steps:4}));document.getElementById('bParty').onclick=()=>post('/api/mode',JSON.stringify({mode:'party'}));document.getElementById('bRelax').onclick=()=>post('/api/mode',JSON.stringify({mode:'relax'}));document.getElementById('bOta').onclick=()=>post('/api/ota',JSON.stringify({force:true}));</script></body></html>)HTML";
 void handleRemote() {
   if (needAuth()) return; server.send(200, "text/html", REMOTE_HTML); }
 String setupFormHtml() {
@@ -301,10 +476,10 @@ void handleSave() {
 }
 void handleStatus() {
   float v = readBatteryV();
-  char buf[430];
-  snprintf(buf, sizeof(buf), "{\"ip\":\"%s\",\"sta\":%s,\"demo\":%s,\"gait\":\"%s\",\"motion\":\"%s\",\"servo\":[%d,%d,%d,%d],\"batV\":%.2f,\"batPct\":%d,\"relaxed\":%s}",
-           myIp.c_str(), staMode ? "true" : "false", demoMode ? "true" : "false", gaitStateStr().c_str(), motion.active ? motion.name.c_str() : "-",
-           servoUs[0], servoUs[1], servoUs[2], servoUs[3], v, batteryPct(v), relaxed ? "true" : "false");
+  char buf[560];
+  snprintf(buf, sizeof(buf), "{\"ip\":\"%s\",\"sta\":%s,\"demo\":%s,\"mode\":\"%s\",\"gait\":\"%s\",\"motion\":\"%s\",\"servo\":[%d,%d,%d,%d],\"batV\":%.2f,\"batPct\":%d,\"relaxed\":%s,\"otaBusy\":%s,\"fw\":\"%s\"}",
+           myIp.c_str(), staMode ? "true" : "false", demoMode ? "true" : "false", modeStr.c_str(), gaitStateStr().c_str(), motion.active ? motion.name.c_str() : "-",
+           servoUs[0], servoUs[1], servoUs[2], servoUs[3], v, batteryPct(v), relaxed ? "true" : "false", otaBusy ? "true" : "false", FW_VERSION);
   server.send(200, "application/json", buf);
 }
 void handleServo() {
@@ -324,30 +499,52 @@ void handleWalk() {
   if (needAuth()) return;
   String body = server.arg("plain"); String dir = "fwd"; int steps = 4;
   extractStr(body, "dir", dir); extractInt(body, "steps", steps);
-  startGait(dir == "back" ? -1 : 1, 0, steps * 2);
-  server.send(200, "application/json", "{\"ok\":true,\"gait\":\"walk\"}");
+  scheduleGait(dir == "back" ? -1 : 1, 0, steps * 2);
+  server.send(200, "application/json", "{\"ok\":true,\"gait\":\"walk\",\"neutral_first\":true}");
 }
 void handleTurn() {
   if (needAuth()) return;
   String body = server.arg("plain"); String t = "right"; int steps = 6;
   extractStr(body, "turn", t); extractInt(body, "steps", steps);
-  startGait(1, t == "left" ? -1 : 1, steps * 2);
-  server.send(200, "application/json", "{\"ok\":true,\"gait\":\"turn\"}");
+  scheduleGait(1, t == "left" ? -1 : 1, steps * 2);
+  server.send(200, "application/json", "{\"ok\":true,\"gait\":\"turn\",\"neutral_first\":true}");
 }
 void handlePose() {
   if (needAuth()) return;
   String body = server.arg("plain"); String name = "neutral";
   extractStr(body, "name", name);
-  if (name == "tiptoe") { const int tg[4] = {1500, 1500, 1850, 1150}; startPose(tg); }
-  else { const int tg[4] = {1500, 1500, 1500, 1500}; startPose(tg); }
+  if (name == "tiptoe") { const int tg[4] = {1500, 1500, 1850, 1150}; schedulePose(tg); }
+  else { const int tg[4] = {1500, 1500, 1500, 1500}; schedulePose(tg); }
   server.send(200, "application/json", "{\"ok\":true,\"pose\":\"" + name + "\"}");
 }
 void handleStop() {
   if (needAuth()) return;
+  if (otaBusy) { server.send(200, "application/json", "{\"ok\":true,\"stop\":false,\"ota\":true}"); return; }
   touchCmd(); exprFlash = 1; exprFlashUntil = millis() + 900;
-  if (gait.active) { gait.stopping = true; gait.ampTarget = 0.0f; }
-  else { const int tg[4] = {1500, 1500, 1500, 1500}; startPose(tg); }
+  const int tg[4] = {1500, 1500, 1500, 1500};
+  schedulePose(tg);
   server.send(200, "application/json", "{\"ok\":true,\"stop\":true}");
+}
+void handleMode() {
+  if (needAuth()) return;
+  String body = server.arg("plain"); String m = "";
+  extractStr(body, "mode", m);
+  bool force = body.indexOf("\"force\":true") >= 0;
+  if (otaBusy && m != "ota") { server.send(409, "application/json", "{\"ok\":false,\"err\":\"ota_busy\"}"); return; }
+  if (m == "party") { requestNeutral(ACT_PARTY); modeStr = "party"; }
+  else if (m == "relax") { requestNeutral(ACT_RELAX); modeStr = "relax"; }
+  else if (m == "ota") { requestNeutral(ACT_OTA, force); modeStr = "ota"; }
+  else if (m == "idle" || m == "stand") { const int tg[4] = {1500,1500,1500,1500}; schedulePose(tg); }
+  else { server.send(400, "application/json", "{\"ok\":false,\"err\":\"mode\"}"); return; }
+  server.send(200, "application/json", "{\"ok\":true,\"mode\":\"" + m + "\",\"neutral_first\":true}");
+}
+void handleOta() {
+  if (needAuth()) return;
+  if (otaBusy) { server.send(409, "application/json", "{\"ok\":false,\"err\":\"ota_busy\"}"); return; }
+  String body = server.arg("plain");
+  bool force = body.indexOf("\"force\":false") < 0;  // mac dinh force=true khi goi /api/ota
+  requestNeutral(ACT_OTA, force); modeStr = "ota";
+  server.send(200, "application/json", "{\"ok\":true,\"mode\":\"ota\",\"force\":" + String(force ? "true" : "false") + "}");
 }
 void handleStream() {
   if (needAuth()) return;
@@ -356,15 +553,20 @@ void handleStream() {
   float wz = constrain(extractFloat(body, "wz", 0.0f), -1.0f, 1.0f);
   touchCmd(); lastStreamMs = millis();
   demoMode = false; poseAnim.active = false;
-  if (!gait.active || !gait.stream) { gait.phase = 0.0f; }
-  gait.stream = true; gait.active = true; gait.stopping = false;
-  gait.dir = (vx >= 0) ? 1 : -1;
   float spd = max(fabsf(vx), fabsf(wz));
-  gait.ampTarget = AMP_US * spd;
-  gait.stepDur = (spd > 0.05f) ? constrain(STEP_DUR / max(spd, 0.15f), 0.4f, 1.8f) : STEP_DUR;
-  gait.turn = (wz > 0.08f) ? 1 : ((wz < -0.08f) ? -1 : 0);
-  gait.turnMix = fabsf(wz);
-  gait.totalSteps = 100000;
+  int dir = (vx >= 0) ? 1 : -1;
+  int turn = (wz > 0.08f) ? 1 : ((wz < -0.08f) ? -1 : 0);
+  float tmix = fabsf(wz);
+  float sdur = (spd > 0.05f) ? constrain(STEP_DUR / max(spd, 0.15f), 0.4f, 1.8f) : STEP_DUR;
+  if (gait.active && gait.stream) {
+    gait.dir = dir; gait.ampTarget = AMP_US * spd; gait.stepDur = sdur;
+    gait.turn = turn; gait.turnMix = tmix; gait.totalSteps = 100000;
+  } else {
+    requestNeutral(ACT_GAIT);
+    nb.pDir = dir; nb.pTurn = turn; nb.pTurnMix = tmix; nb.pSteps = 100000;
+    nb.pStream = true; nb.pAmp = AMP_US * spd; nb.pStepDur = sdur;
+    modeStr = "idle";
+  }
   server.send(200, "application/json", "{\"ok\":true,\"stream\":true}");
 }
 // ================= Google Web Speech STT (robot -> Google truc tiep, khong qua dien thoai) =================
@@ -668,6 +870,8 @@ void setupWiFiAndServer() {
   server.on("/api/motion", HTTP_POST, handleMotion);
   server.on("/api/stt", HTTP_POST, handleStt);
   server.on("/api/listen", HTTP_POST, handleListen);
+  server.on("/api/mode", HTTP_POST, handleMode);
+  server.on("/api/ota", HTTP_POST, handleOta);
   server.begin();
 }
 void setup() {
@@ -688,9 +892,11 @@ void loop() {
   if (dt < 0) dt = 0; if (dt > 0.1f) dt = 0.1f;
   server.handleClient();
   if (gait.stream && gait.active && now - lastStreamMs > 350) { gait.stopping = true; gait.ampTarget = 0.0f; }
-  if (motion.active) motionUpdate(dt);
+  if (nb.active) neutralUpdate(dt);
+  else if (motion.active) motionUpdate(dt);
   else if (gait.active) gaitUpdate(dt);
   else if (poseAnim.active) poseUpdate(dt);
+  else if (partyActive) partyUpdate(dt);
   else if (demoMode && !relaxed) {
     static float ph = 0.0f;
     ph += dt * (2.0f * PI / 2.4f);
@@ -700,7 +906,21 @@ void loop() {
     applyUs(2, 1500);
     applyUs(3, 1500);
   }
-  if (!relaxed && !gait.active && !motion.active && !poseAnim.active && now - lastCmdMs >= RELAX_IDLE_MS) {
+  if (otaPending && !otaBusy && !nb.active) { otaPending = false; runOtaCheckAndUpdate(otaForceReq); }
+  // Tu dong kiem tra ban moi qua GitHub Pages khi robot ranh (sau boot 15s, roi moi 6h)
+  if (staMode && !otaBusy && !otaPending && !nb.active && !gait.active && !motion.active && !poseAnim.active && !partyActive && modeStr != "ota" && now - lastCmdMs > 12000) {
+    static unsigned long lastAutoOta = 0;
+    bool due = (lastAutoOta == 0) ? (now > 15000) : (now - lastAutoOta > 6UL * 3600UL * 1000UL);
+    if (due) {
+      lastAutoOta = now;
+      String rv;
+      if (fetchRemoteVersion(rv) && isNewerVersion(rv, FW_VERSION)) {
+        Serial.printf("[ota] auto update %s -> %s\n", FW_VERSION, rv.c_str());
+        requestNeutral(ACT_OTA, false); modeStr = "ota";
+      }
+    }
+  }
+  if (!relaxed && !gait.active && !motion.active && !poseAnim.active && !partyActive && !nb.active && modeStr != "ota" && now - lastCmdMs >= RELAX_IDLE_MS) {
     for (int i = 0; i < 4; i++) applyUs(i, 1500);
     relaxServos();
     demoMode = false;

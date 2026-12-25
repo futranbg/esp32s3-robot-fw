@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 — fw0.9 DirectGoogleSTT",
-  "version": "0.9.0",
+  "name": "Robot ESP32-S3 — fw1.0 OTA+modes (relax/party/ota, neutral start)",
+  "version": "1.0.0",
   "new_install_prompt_erase": false,
   "builds": [
     {
