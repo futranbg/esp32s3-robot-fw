@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 — fw1.0 OTA+modes (relax/party/ota, neutral start)",
-  "version": "1.0.0",
+  "name": "Robot ESP32-S3 — fw1.0.1 OTA+modes+auto-asym",
+  "version": "1.0.1",
   "new_install_prompt_erase": false,
   "builds": [
     {

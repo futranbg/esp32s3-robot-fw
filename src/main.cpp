@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw1.0 (OTA auto + mode relax/party/ota + moi action bat dau 1500x4 + direct Google STT) — gait onboard + stream RC + remote web + OLED
+// Robot ESP32-S3 fw1.0.1 (auto asym theo huong + OTA auto + mode relax/party/ota + moi action bat dau 1500x4 + direct Google STT) — gait onboard + stream RC + remote web + OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -46,7 +46,9 @@ unsigned long lastStreamMs = 0;
 unsigned long exprFlashUntil = 0;
 int exprFlash = 0;
 String modeStr = "idle";
-const char* FW_VERSION = "1.0.0";
+const char* FW_VERSION = "1.0.1";
+const float ASYM_FWD = 0.02f;   // hieu chuan sine-asym: di tien
+const float ASYM_BWD = -0.12f;  // di lui
 const char* OTA_MANIFEST_URL = "https://futranbg.github.io/esp32s3-robot-fw/manifest.json";
 const char* OTA_FIRMWARE_URL = "https://futranbg.github.io/esp32s3-robot-fw/fw/firmware.bin";
 bool partyActive = false;
@@ -174,7 +176,8 @@ void gaitUpdate(float dt) {
   if (!gait.stopping && !gait.stream && travelled >= totalPhase * 0.72f) { gait.stopping = true; gait.ampTarget = 0.0f; }
   if (gait.stopping && gait.amp < 8.0f) { gaitEnd(); return; }
   if (!gait.stream && travelled >= totalPhase && gait.amp < 8.0f) { gaitEnd(); return; }
-  float ampR = gait.amp, ampL = gait.amp;
+  float asym = (gait.dir > 0 ? ASYM_FWD : ASYM_BWD) * (1.0f - fabsf(gait.turnMix));
+  float ampR = gait.amp * (1.0f + asym), ampL = gait.amp * (1.0f - asym);
   float inner = gait.amp * (1.0f - 0.6f * fabsf(gait.turnMix));
   if (gait.turn < 0) ampL = inner; else if (gait.turn > 0) ampR = inner;
   float pR = gait.phase;
