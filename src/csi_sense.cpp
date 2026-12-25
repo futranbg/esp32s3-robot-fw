@@ -350,6 +350,7 @@ String csiRadarJson() {
   bool present = s_present;
   bool motion = s_motion;
   bool calib = s_calibrating;
+  bool glance = csiSenseGlance();
   uint32_t now = millis();
   uint32_t age = s_lastSampleMs ? (now - s_lastSampleMs) : 0;
   bool ready = en && s_samples >= 5 && s_lastSampleMs != 0 && age < 1000;
