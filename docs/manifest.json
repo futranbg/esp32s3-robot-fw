@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 — fw1.0.3 smooth motion engine PCHIP+auto asym",
-  "version": "1.0.3",
+  "name": "Robot ESP32-S3 — fw1.0.4 constant-speed motion engine (no timestamp/no neutral stop)",
+  "version": "1.0.4",
   "new_install_prompt_erase": false,
   "builds": [
     {
