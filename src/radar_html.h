@@ -40,6 +40,7 @@ button:disabled{opacity:.5}
  <div class="radarWrap"><canvas id="radar" width="340" height="340"></canvas></div>
  <div class="bar"><i id="metricBar"></i></div>
  <div class="legend"><span>metric / ngưỡng hiệu dụng</span><span id="thrText">ngưỡng —</span></div>
+ <div id="eyeText" class="note" style="margin-top:4px">MẮT OLED: —</div>
  <div class="grid2" style="margin-top:8px">
   <div class="stat"><div class="k">METRIC</div><div class="v" id="vMetric">—</div></div>
   <div class="stat"><div class="k">BASELINE</div><div class="v" id="vBase">—</div></div>
@@ -50,8 +51,8 @@ button:disabled{opacity:.5}
  <div class="note">Radar 1 link: chỉ phát hiện chuyển động, <b>không có hướng hay khoảng cách</b>. Vệt quét chạy theo <b>thời gian</b>; không có chấm mục tiêu giả. Robot đang chạy thì cảm biến tạm nghỉ. Mắt OLED đảo qua lại chỉ là biểu cảm.</div>
 </div>
 <div class="card"><div class="chartTitle"><span>METRIC 60 GIÂY</span><span id="chartInfo">—</span></div><canvas id="chart" width="480" height="150"></canvas></div>
-<div class="card"><div class="chartTitle"><span>WATERFALL 32 DẢI SUBCARRIER</span><span>Δ% so với baseline (mới nhất ở dưới)</span></div><canvas id="wf" width="480" height="240"></canvas><div class="legend"><span style="color:#3d9cff">▼ giảm</span><span>0</span><span style="color:#ff6a3d">tăng ▲</span></div></div>
-<div class="note" style="text-align:center">RobotS3 · fw1.2.0 · LAN only</div>
+<div class="card"><div class="chartTitle"><span>WATERFALL 32 DẢI SUBCARRIER</span><span>Δ% / baseline (±35% full scale, mới nhất ở dưới)</span></div><canvas id="wf" width="480" height="240"></canvas><div class="legend"><span style="color:#3d9cff">▼ giảm</span><span>0</span><span style="color:#ff6a3d">tăng ▲</span></div></div>
+<div class="note" style="text-align:center">RobotS3 · fw1.2.1 · LAN only</div>
 </div><div id="toast"></div>
 <script>
 (function(){
@@ -68,6 +69,7 @@ function stateText(){
  if(data.enabled===false)return 'CSI ĐANG TẮT';
  if(data.busy)return 'CẢM BIẾN NGHỈ (ROBOT ĐANG CHẠY)';
  if(data.calib)return 'ĐANG HIỆU CHUẨN…';
+ if(data.glance)return 'ĐỈNH NGẮN — MẮT NGÓ';
  if(data.motion)return 'CÓ CHUYỂN ĐỘNG';
  if(data.present)return 'CÓ HIỆN DIỆN / CHUYỂN ĐỘNG GẦN ĐÂY';
  return 'TRỐNG';
@@ -77,8 +79,9 @@ function updateUI(){
  if(!data)return;
  var thrEff=Math.max(data.thr||0,(data.baseline||0)*3);
  stateEl.textContent=paused?'TẠM DỪNG':stateText();
- stateEl.style.color=paused?'#ffb454':data.busy?'#ffb454':data.calib?'#ffb454':(data.motion||data.present)?'#ff5d3a':'#39ffb0';
+ stateEl.style.color=paused?'#ffb454':data.busy?'#ffb454':data.calib?'#ffb454':(data.motion||data.present||data.glance)?'#ff5d3a':'#39ffb0';
  subEl.textContent=paused?'đã tạm dừng poll':'age '+data.age_ms+' ms · samples '+data.samples;
+ document.getElementById('eyeText').textContent='MẮT OLED: '+(paused?'TẠM DỪNG':data.busy?'NGHỈ (ROBOT ĐANG CHẠY)':data.calib?'—':((data.motion||data.present)?'ĐANG NGÓ + CHỚP':(data.glance?'ĐANG NGÓ (ĐỈNH NGẮN)':'BÌNH THƯỜNG')));
  document.getElementById('vMetric').textContent=tal(data.metric);
  document.getElementById('vBase').textContent=tal(data.baseline);
  document.getElementById('vThr').textContent=tal(thrEff);
@@ -126,7 +129,7 @@ function drawWf(){
  for(var r=0;r<rows.length;r++){
   var yy=H-(rows.length-r)*rowH;
   for(var c=0;c<cols;c++){
-   var v=rows[r][c]||0,al=0.12+0.88*Math.min(1,Math.abs(v)/100);
+   var v=rows[r][c]||0,al=0.06+0.94*Math.pow(Math.min(1,Math.abs(v)/35),1.3);
    if(v>=0)wx.fillStyle='rgba(255,106,61,'+al.toFixed(2)+')';else wx.fillStyle='rgba(61,156,255,'+al.toFixed(2)+')';
    wx.fillRect(c*cw,yy,cw-0.3,rowH);
   }
@@ -149,7 +152,7 @@ function drawRadar(ts){
  rx.strokeStyle='rgba(77,227,255,.75)';rx.beginPath();rx.moveTo(0,0);rx.lineTo(rad,0);rx.stroke();rx.restore();
  var d=data,thrE=d?Math.max(d.thr||0,(d.baseline||0)*3):0.12;
  var ratio=d?Math.max(0,Math.min(1.5,(d.metric||0)/Math.max(thrE,0.001))):0;
- var hot=!!(d&&(d.motion||d.present));
+ var hot=!!(d&&(d.motion||d.present||d.glance));
  var glowR=24+ratio*rad*0.5;
  var gl=rx.createRadialGradient(cx0,cy0,0,cx0,cy0,glowR);
  if(hot){gl.addColorStop(0,'rgba(255,93,58,.34)');gl.addColorStop(.55,'rgba(255,180,84,.16)');gl.addColorStop(1,'rgba(255,93,58,0)');}
@@ -165,7 +168,7 @@ function drawRadar(ts){
  rx.font='10px ui-monospace,monospace';rx.textAlign='center';
  rx.fillStyle='rgba(125,166,184,.85)';rx.fillText('VỆT QUÉT THỜI GIAN (KHÔNG PHẢI HƯỚNG)',cx0,18);
  rx.fillStyle=hot?'#ffb454':'#8bd6e8';rx.font='bold 13px ui-monospace,monospace';
- var lab=paused?'TẠM DỪNG':(!d?'CHỜ DỮ LIỆU':d.busy?'CẢM BIẾN NGHỈ':d.calib?'HIỆU CHUẨN':d.motion?'CHUYỂN ĐỘNG':d.present?'CÓ HIỆN DIỆN':'TRỐNG');
+ var lab=paused?'TẠM DỪNG':(!d?'CHỜ DỮ LIỆU':d.busy?'CẢM BIẾN NGHỈ':d.calib?'HIỆU CHUẨN':d.motion?'CHUYỂN ĐỘNG':d.present?'CÓ HIỆN DIỆN':d.glance?'ĐỈNH NGẮN':'TRỐNG');
  rx.fillText(lab,cx0,cy0+2);
  rx.fillStyle='rgba(125,166,184,.8)';rx.font='9px ui-monospace,monospace';rx.fillText('1 LINK · KHÔNG CÓ HƯỚNG',cx0,H-12);
 }

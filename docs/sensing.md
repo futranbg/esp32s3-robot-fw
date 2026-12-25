@@ -73,3 +73,8 @@ Namespace `csisense`: `en` (bool), `thr` (float), `hold_ms` (uint32), `cal` (boo
 - GET /radar: 1-link radar page (embedded, no CDN), explicit KHONG CO HUONG label; 10 Hz polling; stops when tab hidden.
 - OLED FACE_WATCH: eyes glance +/-3.5 px + blink when idle and present/motion; never writes servos.
 - busy clears present/motion to avoid stale flags after motion.
+
+## fw1.2.1
+
+- Adds glance flag to /api/radar (1.2 s after metric crosses effective threshold).
+- Watch face blink/glance made more visible; waterfall UI rescaled to +/-35%.
