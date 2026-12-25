@@ -22,6 +22,10 @@ jobs:
         run: python3 tools/gen_motion_lib.py
       - name: Build firmware
         run: pio run -e esp32-s3-devkitc-1
+      - name: Report firmware size (diagnostic)
+        run: |
+          stat -c '%s %n' .pio/build/esp32-s3-devkitc-1/firmware.bin
+          python3 -c "import os; n=os.path.getsize('.pio/build/esp32-s3-devkitc-1/firmware.bin'); print('SIZE_CHECK fw=firmware.bin bytes=%d baseline=1341936 delta=%d' % (n, n-1341936))"
       - name: Collect bins
         if: github.event_name != 'pull_request'
         run: |
