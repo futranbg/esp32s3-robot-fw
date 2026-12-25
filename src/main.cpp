@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw1.1.0 (fw1.0.7 + Wi-Fi CSI sensing: /api/sensing /api/sense, ping gateway 20Hz, presence/motion flags) — gait onboard + stream RC + remote web + OLED
+// Robot ESP32-S3 fw1.1.1 (fw1.1.0 + X-Robot-Token header collection + OLED face 1.2x) — gait onboard + stream RC + remote web + OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -67,7 +67,7 @@ unsigned long wifiUpSince = 0;
 int manualFace = -1;
 unsigned long manualFaceUntil = 0;
 String modeStr = "idle";
-const char* FW_VERSION = "1.1.0";
+const char* FW_VERSION = "1.1.1";
 const float ASYM_FWD = 0.02f;   // hieu chuan sine-asym: di tien
 const float ASYM_BWD = -0.12f;  // di lui
 const float MOTION_SPEED_US = 800.0f; // us/giay: toc do co dinh khi phat motion JSON (bo qua timestamp)
@@ -245,85 +245,123 @@ String gaitStateStr() {
   int half = (int)(fabsf(gait.phase) / PI);
   return s + " " + String(half) + "/" + String(gait.totalSteps);
 }
-// ---- OLED expressive face renderer (128x64 SH1106) ----
+// ---- OLED expressive face renderer (128x64 SH1106), face scaled 1.2x ----
 enum FaceId { FACE_SMILE=0, FACE_CALM, FACE_WINK, FACE_TOUCHED, FACE_GRIN, FACE_BEAM, FACE_SUSPICIOUS, FACE_CRAZY, FACE_PAIN, FACE_ANNOYED, FACE_SAD, FACE_CRY, FACE_ANGRY, FACE_TEAR, FACE_PLEAD, FACE_VICTORY, FACE_THUMB, FACE_LOVE, FACE_SICK };
-void fillEllipse(int cx, int cy, int rx, int ry) {
-  if (rx < 1) rx = 1; if (ry < 1) ry = 1;
-  for (int dy = -ry; dy <= ry; dy++) {
-    float k = 1.0f - (float)(dy * dy) / (float)(ry * ry);
-    int dx = (int)(rx * sqrtf(k > 0.0f ? k : 0.0f) + 0.5f);
-    u8g2.drawHLine(cx - dx, cy + dy, 2 * dx + 1);
+const float FACE_SCALE = 1.2f;
+int faceSx(int x) { return 64 + (int)lroundf(((float)x - 64.0f) * FACE_SCALE); }
+int faceSy(int y) { return 32 + (int)lroundf(((float)y - 32.0f) * FACE_SCALE); }
+int faceSv(int v) { return (int)lroundf((float)v * FACE_SCALE); }
+struct FaceGfx {
+  void setDrawColor(int c) { u8g2.setDrawColor(c); }
+  void drawLine(int x0, int y0, int x1, int y1) { u8g2.drawLine(faceSx(x0), faceSy(y0), faceSx(x1), faceSy(y1)); }
+  void drawHLine(int x, int y, int w) {
+    if (w <= 0) return;
+    int x0 = faceSx(x), x1 = faceSx(x + w - 1);
+    if (x1 < x0) { int t = x0; x0 = x1; x1 = t; }
+    u8g2.drawHLine(x0, faceSy(y), x1 - x0 + 1);
   }
-}
+  void drawVLine(int x, int y, int h) {
+    if (h <= 0) return;
+    int y0 = faceSy(y), y1 = faceSy(y + h - 1);
+    if (y1 < y0) { int t = y0; y0 = y1; y1 = t; }
+    u8g2.drawVLine(faceSx(x), y0, y1 - y0 + 1);
+  }
+  void fillEllipse(int cx, int cy, int rx, int ry) {
+    if (rx < 1) rx = 1; if (ry < 1) ry = 1;
+    int icx = faceSx(cx), icy = faceSy(cy);
+    int srx = faceSv(rx), sry = faceSv(ry);
+    if (srx < 1) srx = 1; if (sry < 1) sry = 1;
+    for (int dy = -sry; dy <= sry; dy++) {
+      float k = 1.0f - (float)(dy * dy) / (float)(sry * sry);
+      int dx = (int)(srx * sqrtf(k > 0.0f ? k : 0.0f) + 0.5f);
+      u8g2.drawHLine(icx - dx, icy + dy, 2 * dx + 1);
+    }
+  }
+  void drawDisc(int x, int y, int r) { fillEllipse(x, y, r, r); }
+  void drawCircle(int x, int y, int r) { u8g2.drawCircle(faceSx(x), faceSy(y), max(1, faceSv(r))); }
+  void drawTriangle(int x0, int y0, int x1, int y1, int x2, int y2) { u8g2.drawTriangle(faceSx(x0), faceSy(y0), faceSx(x1), faceSy(y1), faceSx(x2), faceSy(y2)); }
+  void drawRFrame(int x, int y, int w, int h, int r) {
+    if (w <= 0 || h <= 0) return;
+    int x0 = faceSx(x), x1 = faceSx(x + w - 1);
+    int y0 = faceSy(y), y1 = faceSy(y + h - 1);
+    if (x1 < x0) { int t = x0; x0 = x1; x1 = t; }
+    if (y1 < y0) { int t = y0; y0 = y1; y1 = t; }
+    u8g2.drawRFrame(x0, y0, x1 - x0 + 1, y1 - y0 + 1, max(1, faceSv(r)));
+  }
+};
+FaceGfx faceG;
+void fillEllipse(int cx, int cy, int rx, int ry) { faceG.fillEllipse(cx, cy, rx, ry); }
 void drawCurve(int cx, int cy, int half, int depth, bool up) {
   if (half < 1) return;
   int px = cx - half, py = cy;
   for (int x = -half + 1; x <= half; x++) {
     float f = (float)x / (float)half;
     int y = cy + (int)((up ? -1.0f : 1.0f) * (float)depth * (1.0f - f * f));
-    u8g2.drawLine(px, py, cx + x, y); px = cx + x; py = y;
+    faceG.drawLine(px, py, cx + x, y); px = cx + x; py = y;
   }
 }
 void eyeOpen(int cx, int cy, int rx, int ry, int look, bool sparkle) {
   fillEllipse(cx, cy, rx, ry);
   int prx = rx / 2; if (prx < 1) prx = 1;
   int pry = ry / 2; if (pry < 1) pry = 1;
-  u8g2.setDrawColor(0); fillEllipse(cx + look, cy, prx, pry);
-  if (sparkle) { u8g2.setDrawColor(1); u8g2.drawDisc(cx + look - 1, cy - 1, 1); }
-  u8g2.setDrawColor(1);
+  faceG.setDrawColor(0); fillEllipse(cx + look, cy, prx, pry);
+  if (sparkle) { faceG.setDrawColor(1); faceG.drawDisc(cx + look - 1, cy - 1, 1); }
+  faceG.setDrawColor(1);
 }
 void eyeLine(int cx, int cy, int half) {
-  u8g2.drawLine(cx - half, cy, cx + half, cy);
-  u8g2.drawLine(cx - half + 1, cy + 1, cx + half - 1, cy + 1);
+  faceG.drawLine(cx - half, cy, cx + half, cy);
+  faceG.drawLine(cx - half + 1, cy + 1, cx + half - 1, cy + 1);
 }
 void browLine(int x1, int y1, int x2, int y2) {
-  u8g2.drawLine(x1, y1, x2, y2);
-  u8g2.drawLine(x1, y1 + 1, x2, y2 + 1);
+  faceG.drawLine(x1, y1, x2, y2);
+  faceG.drawLine(x1, y1 + 1, x2, y2 + 1);
 }
 void mouthSmile(int cx, int y, int half, int depth) { drawCurve(cx, y, half, depth, false); }
 void mouthFrown(int cx, int y, int half, int depth) { drawCurve(cx, y, half, depth, true); }
 void mouthOpen(int cx, int top, int hw, int h, int tongue) {
   if (hw < 1) hw = 1; if (h < 1) h = 1;
-  for (int dy = 0; dy <= h; dy++) {
-    float f = (float)dy / (float)h;
-    int dx = (int)(hw * sqrtf(1.0f - f * f) + 0.5f);
-    u8g2.drawHLine(cx - dx, top + dy, 2 * dx + 1);
+  int scx = faceSx(cx), stop = faceSy(top);
+  int shw = max(1, faceSv(hw)), sh = max(1, faceSv(h));
+  for (int dy = 0; dy <= sh; dy++) {
+    float f = (float)dy / (float)sh;
+    int dx = (int)(shw * sqrtf(1.0f - f * f) + 0.5f);
+    u8g2.drawHLine(scx - dx, stop + dy, 2 * dx + 1);
   }
-  if (tongue) { u8g2.setDrawColor(0); fillEllipse(cx, top + h - 1, hw / 2, h / 4 > 0 ? h / 4 : 1); u8g2.setDrawColor(1); }
+  if (tongue) { faceG.setDrawColor(0); fillEllipse(cx, top + h - 1, hw / 2, h / 4 > 0 ? h / 4 : 1); faceG.setDrawColor(1); }
 }
 void mouthWave(int cx, int cy, int half, int amp) {
   int px = cx - half, py = cy;
   for (int x = -half + 1; x <= half; x++) {
     int y = cy + (int)(amp * sinf((float)x * 0.9f));
-    u8g2.drawLine(px, py, cx + x, y); px = cx + x; py = y;
+    faceG.drawLine(px, py, cx + x, y); px = cx + x; py = y;
   }
 }
 void tearDrop(int x, int y, int s) {
-  u8g2.drawTriangle(x - s, y, x, y - s * 2, x + s, y);
+  faceG.drawTriangle(x - s, y, x, y - s * 2, x + s, y);
   fillEllipse(x, y + 1, s, s + 1);
 }
 void iconPeace(int x, int y) {
   fillEllipse(x, y + 5, 5, 4);
-  u8g2.drawLine(x - 1, y + 2, x - 5, y - 7);
-  u8g2.drawLine(x + 1, y + 2, x + 5, y - 7);
-  u8g2.drawLine(x - 4, y + 5, x - 8, y + 2);
-  u8g2.setDrawColor(0); u8g2.drawLine(x - 2, y + 5, x + 3, y + 5); u8g2.setDrawColor(1);
+  faceG.drawLine(x - 1, y + 2, x - 5, y - 7);
+  faceG.drawLine(x + 1, y + 2, x + 5, y - 7);
+  faceG.drawLine(x - 4, y + 5, x - 8, y + 2);
+  faceG.setDrawColor(0); faceG.drawLine(x - 2, y + 5, x + 3, y + 5); faceG.setDrawColor(1);
 }
 void iconThumb(int x, int y) {
   fillEllipse(x, y + 4, 6, 5);
   fillEllipse(x - 5, y - 3, 2, 5);
-  u8g2.setDrawColor(0);
-  u8g2.drawLine(x - 2, y + 2, x + 3, y + 2);
-  u8g2.drawLine(x - 1, y + 5, x + 3, y + 5);
-  u8g2.setDrawColor(1);
+  faceG.setDrawColor(0);
+  faceG.drawLine(x - 2, y + 2, x + 3, y + 2);
+  faceG.drawLine(x - 1, y + 5, x + 3, y + 5);
+  faceG.setDrawColor(1);
 }
 void iconLove(int x, int y) {
   fillEllipse(x, y + 5, 5, 4);
-  u8g2.drawLine(x - 2, y + 3, x - 7, y - 1);
-  u8g2.drawLine(x - 1, y + 2, x - 1, y - 7);
-  u8g2.drawLine(x + 3, y + 3, x + 6, y - 5);
+  faceG.drawLine(x - 2, y + 3, x - 7, y - 1);
+  faceG.drawLine(x - 1, y + 2, x - 1, y - 7);
+  faceG.drawLine(x + 3, y + 3, x + 6, y - 5);
   fillEllipse(x + 3, y - 11, 2, 2); fillEllipse(x + 7, y - 11, 2, 2);
-  u8g2.drawTriangle(x + 1, y - 9, x + 9, y - 9, x + 5, y - 5);
+  faceG.drawLine(x + 1, y - 9, x + 9, y - 9); faceG.drawLine(x + 9, y - 9, x + 5, y - 5); faceG.drawLine(x + 5, y - 5, x + 1, y - 9);
 }
 void drawFace(FaceId f, unsigned long now) {
   bool blink = ((now + 1100UL) % 4300UL) < 130UL;
@@ -344,7 +382,7 @@ void drawFace(FaceId f, unsigned long now) {
       eyeOpen(lx, ey, 8, 9, look / 2, true); eyeOpen(rx, ey, 8, 9, look / 2, true);
       browLine(lx - 8, 18, lx + 5, 13); browLine(rx + 8, 18, rx - 5, 13);
       mouthSmile(64, 45, 8, 3);
-      u8g2.drawDisc(lx - 5, ey + 10, 1); u8g2.drawDisc(rx + 5, ey + 10, 1);
+      faceG.drawDisc(lx - 5, ey + 10, 1); faceG.drawDisc(rx + 5, ey + 10, 1);
       break;
     case FACE_GRIN:
       drawCurve(lx, ey + 2, 7, 4, true); drawCurve(rx, ey + 2, 7, 4, true);
@@ -353,13 +391,13 @@ void drawFace(FaceId f, unsigned long now) {
     case FACE_BEAM:
       drawCurve(lx, ey + 1, 8, 5, true); drawCurve(rx, ey + 1, 8, 5, true);
       mouthOpen(64, 38, 17, 13, 1);
-      u8g2.setDrawColor(0); u8g2.drawHLine(66 - 11, 43, 22); u8g2.setDrawColor(1);
+      faceG.setDrawColor(0); faceG.drawHLine(66 - 11, 43, 22); faceG.setDrawColor(1);
       break;
     case FACE_SUSPICIOUS:
       if (blink) { eyeLine(lx, ey, 7); eyeLine(rx, ey, 7); }
-      else { eyeOpen(lx, ey, 6, 7, 2, false); fillEllipse(rx, ey + 1, 7, 3); u8g2.setDrawColor(0); fillEllipse(rx + 1, ey + 1, 3, 1); u8g2.setDrawColor(1); }
+      else { eyeOpen(lx, ey, 6, 7, 2, false); fillEllipse(rx, ey + 1, 7, 3); faceG.setDrawColor(0); fillEllipse(rx + 1, ey + 1, 3, 1); faceG.setDrawColor(1); }
       browLine(lx - 8, 16, lx + 7, 15); browLine(rx + 8, 15, rx - 3, 10);
-      u8g2.drawLine(54, 46, 73, 44);
+      faceG.drawLine(54, 46, 73, 44);
       break;
     case FACE_CRAZY: {
       int wob = (int)(sinf((float)now / 90.0f) * 1.5f);
@@ -369,15 +407,15 @@ void drawFace(FaceId f, unsigned long now) {
       fillEllipse(64, 49, 4, 3);
     } break;
     case FACE_PAIN:
-      u8g2.drawLine(lx - 7, ey - 6, lx + 5, ey); u8g2.drawLine(lx - 7, ey + 6, lx + 5, ey);
-      u8g2.drawLine(rx + 7, ey - 6, rx - 5, ey); u8g2.drawLine(rx + 7, ey + 6, rx - 5, ey);
+      faceG.drawLine(lx - 7, ey - 6, lx + 5, ey); faceG.drawLine(lx - 7, ey + 6, lx + 5, ey);
+      faceG.drawLine(rx + 7, ey - 6, rx - 5, ey); faceG.drawLine(rx + 7, ey + 6, rx - 5, ey);
       mouthWave(64, 46, 12, 3);
       break;
     case FACE_ANNOYED:
       browLine(lx - 8, 14, lx + 6, 19); browLine(rx + 8, 14, rx - 6, 19);
       eyeOpen(lx, ey, 6, 3, look, false); eyeOpen(rx, ey, 6, 3, look, false);
-      u8g2.drawRFrame(64 - 11, 43, 22, 7, 2);
-      for (int i = -4; i <= 4; i += 4) u8g2.drawVLine(64 + i, 44, 5);
+      faceG.drawRFrame(64 - 11, 43, 22, 7, 2);
+      for (int i = -4; i <= 4; i += 4) faceG.drawVLine(64 + i, 44, 5);
       break;
     case FACE_SAD:
       browLine(lx - 8, 18, lx + 5, 13); browLine(rx + 8, 18, rx - 5, 13);
@@ -396,7 +434,7 @@ void drawFace(FaceId f, unsigned long now) {
       eyeOpen(lx, ey, 6, 3, look, false); eyeOpen(rx, ey, 6, 3, look, false);
       mouthFrown(64, 46, 11, 4);
       int sy = 34 + (int)(sinf((float)now / 220.0f) * 2.0f);
-      u8g2.drawCircle(9, sy, 3); u8g2.drawCircle(119, sy + 3, 3);
+      faceG.drawCircle(14, sy, 3); faceG.drawCircle(113, sy + 3, 3);
     } break;
     case FACE_TEAR: {
       browLine(lx - 8, 18, lx + 5, 13); browLine(rx + 8, 18, rx - 5, 13);
@@ -429,8 +467,8 @@ void drawFace(FaceId f, unsigned long now) {
       browLine(lx - 8, 17, lx + 5, 12); browLine(rx + 8, 17, rx - 5, 12);
       eyeLine(lx, ey + 1, 6); eyeLine(rx, ey + 1, 6);
       mouthWave(64, 46, 10, 2);
-      u8g2.drawLine(70, 45, 94, 38); fillEllipse(97, 37, 3, 3);
-      u8g2.setDrawColor(0); fillEllipse(97, 37, 1, 1); u8g2.setDrawColor(1);
+      faceG.drawLine(70, 45, 94, 38); fillEllipse(97, 37, 3, 3);
+      faceG.setDrawColor(0); fillEllipse(97, 37, 1, 1); faceG.setDrawColor(1);
       tearDrop(18, 14 + (int)((now / 80UL) % 6UL), 2);
     } break;
     case FACE_SMILE:
@@ -1391,6 +1429,8 @@ void setupWiFiAndServer() {
   server.on("/api/sensing", HTTP_GET, handleSensing);
   server.on("/api/sense", HTTP_POST, handleSense);
   server.on("/api/ota", HTTP_POST, handleOta);
+  static const char* headerKeys[] = {"X-Robot-Token"};
+  server.collectHeaders(headerKeys, 1);
   server.begin();
   webSocket.begin();
   webSocket.onEvent(wsEvent);

@@ -1,4 +1,4 @@
-# Wi-Fi CSI sensing (fw1.1.0)
+# Wi-Fi CSI sensing (fw1.1.0+, hiện hành fw1.1.1)
 
 Robot dùng Wi-Fi Channel State Information để phát hiện **người có mặt / chuyển động** trong phòng, không cần thêm cảm biến phần cứng.
 
@@ -59,7 +59,7 @@ Namespace `csisense`: `en` (bool), `thr` (float), `hold_ms` (uint32), `cal` (boo
 ## Tích hợp firmware
 
 - `src/csi_sense.h`, `src/csi_sense.cpp`: module sensing.
-- `src/main.cpp`: gọi `csiSenseBegin()` sau khi STA kết nối; thêm route `/api/sensing`, `/api/sense`; trong `loop()` tính cờ busy và gọi `csiSenseSetBusy()` + `csiSenseLoop()`; `statusJson()` bổ sung 2 key mới; `FW_VERSION` = `1.1.0`.
+- `src/main.cpp`: gọi `csiSenseBegin()` sau khi STA kết nối; thêm route `/api/sensing`, `/api/sense`; trong `loop()` tính cờ busy và gọi `csiSenseSetBusy()` + `csiSenseLoop()`; `statusJson()` bổ sung 2 key mới; `FW_VERSION` = `1.1.1`; fw1.1.1 thêm `server.collectHeaders({"X-Robot-Token"})` (header auth) và scale toàn bộ mặt OLED 1.2x quanh tâm màn hình.
 - Không thêm thư viện ngoài: dùng `esp_ping` + `esp_wifi_set_csi` có sẵn trong Arduino-ESP32 (IDF 4.4).
 
 ## Kiểm thử
