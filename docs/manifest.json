@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 — fw1.0.4 constant-speed motion engine (no timestamp/no neutral stop)",
-  "version": "1.0.4",
+  "name": "Robot ESP32-S3 — fw1.0.5 constant-speed + 19 expressive faces + OLED face-only after 60s",
+  "version": "1.0.5",
   "new_install_prompt_erase": false,
   "builds": [
     {

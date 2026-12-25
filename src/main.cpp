@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw1.0.4 (smooth motion PCHIP + auto asym cho JSON motion) (auto asym theo huong + OTA auto + mode relax/party/ota + moi action bat dau 1500x4 + direct Google STT) — gait onboard + stream RC + remote web + OLED
+// Robot ESP32-S3 fw1.0.5 (constant-speed motion engine + 19 expressive faces + an IP/thong so sau 60s WiFi + relax ve center truoc khi ngat servo) — gait onboard + stream RC + remote web + OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -45,8 +45,11 @@ const unsigned long RELAX_IDLE_MS = 60000UL;
 unsigned long lastStreamMs = 0;
 unsigned long exprFlashUntil = 0;
 int exprFlash = 0;
+unsigned long wifiUpSince = 0;
+int manualFace = -1;
+unsigned long manualFaceUntil = 0;
 String modeStr = "idle";
-const char* FW_VERSION = "1.0.4";
+const char* FW_VERSION = "1.0.5";
 const float ASYM_FWD = 0.02f;   // hieu chuan sine-asym: di tien
 const float ASYM_BWD = -0.12f;  // di lui
 const float MOTION_SPEED_US = 800.0f; // us/giay: toc do co dinh khi phat motion JSON (bo qua timestamp)
@@ -114,6 +117,7 @@ void applyUs(int idx, int us) {
   ledcWrite(servoPins[idx], usToDuty(us));
 }
 void relaxServos() {
+  // Chi goi sau khi servo da ve center (neutral blend); luc nghi van giu logic center 1500.
   for (int i = 0; i < 4; i++) { servoUs[i] = 1500; ledcWrite(servoPins[i], 0); }
   relaxed = true;
 }
@@ -121,6 +125,7 @@ void wakeFromRelax() {
   if (!relaxed) return;
   relaxed = false;
   if (modeStr == "relax") modeStr = "idle";
+  // Sau relax (thuc day): luon bat lai dung center 1500 truoc khi chay tiep action.
   for (int i = 0; i < 4; i++) ledcWrite(servoPins[i], usToDuty(1500));
   servoUs[0] = servoUs[1] = servoUs[2] = servoUs[3] = 1500;
 }
@@ -217,31 +222,228 @@ String gaitStateStr() {
   int half = (int)(fabsf(gait.phase) / PI);
   return s + " " + String(half) + "/" + String(gait.totalSteps);
 }
-// ---- Bieu cam OLED ----
-void drawEye(int cx, int mode, bool blink) {
-  int cy = 26;
-  if (mode == 2) { u8g2.drawLine(cx - 7, cy, cx + 7, cy); return; }
-  if (mode == 3) { u8g2.drawLine(cx - 6, cy - 6, cx + 6, cy + 6); u8g2.drawLine(cx - 6, cy + 6, cx + 6, cy - 6); return; }
-  if (mode == 1) {
-    u8g2.drawLine(cx - 8, cy + 2, cx, cy - 7); u8g2.drawLine(cx, cy - 7, cx + 8, cy + 2);
-    u8g2.drawLine(cx - 8, cy + 4, cx, cy - 5); u8g2.drawLine(cx, cy - 5, cx + 8, cy + 4);
-    return;
+// ---- OLED expressive face renderer (128x64 SH1106) ----
+enum FaceId { FACE_SMILE=0, FACE_CALM, FACE_WINK, FACE_TOUCHED, FACE_GRIN, FACE_BEAM, FACE_SUSPICIOUS, FACE_CRAZY, FACE_PAIN, FACE_ANNOYED, FACE_SAD, FACE_CRY, FACE_ANGRY, FACE_TEAR, FACE_PLEAD, FACE_VICTORY, FACE_THUMB, FACE_LOVE, FACE_SICK };
+void fillEllipse(int cx, int cy, int rx, int ry) {
+  if (rx < 1) rx = 1; if (ry < 1) ry = 1;
+  for (int dy = -ry; dy <= ry; dy++) {
+    float k = 1.0f - (float)(dy * dy) / (float)(ry * ry);
+    int dx = (int)(rx * sqrtf(k > 0.0f ? k : 0.0f) + 0.5f);
+    u8g2.drawHLine(cx - dx, cy + dy, 2 * dx + 1);
   }
-  if (blink) { u8g2.drawLine(cx - 7, cy, cx + 7, cy); return; }
-  int r = (mode == 4) ? 7 : 5;
-  int look = (int)((millis() / 2400) % 3) - 1;
-  u8g2.drawDisc(cx + look * 2, cy, r);
 }
-void drawMouth(int mode) {
-  int cx = 64;
-  if (mode == 1) { for (int x = -10; x <= 10; x += 2) { float f = x / 10.0f; int y = 44 + (int)(6.0f * (1.0f - f * f)); u8g2.drawDisc(cx + x, y, 1); } }
-  else if (mode == 2) { u8g2.drawLine(cx - 5, 50, cx + 5, 50); }
-  else if (mode == 3) { for (int x = -10; x <= 10; x += 2) { int y = 48 + ((x / 2) % 2 == 0 ? -2 : 2); u8g2.drawDisc(cx + x, y, 1); } }
-  else if (mode == 4) { u8g2.drawCircle(cx, 49, 4); }
-  else { u8g2.drawLine(cx - 6, 49, cx + 6, 49); }
+void drawCurve(int cx, int cy, int half, int depth, bool up) {
+  if (half < 1) return;
+  int px = cx - half, py = cy;
+  for (int x = -half + 1; x <= half; x++) {
+    float f = (float)x / (float)half;
+    int y = cy + (int)((up ? -1.0f : 1.0f) * (float)depth * (1.0f - f * f));
+    u8g2.drawLine(px, py, cx + x, y); px = cx + x; py = y;
+  }
+}
+void eyeOpen(int cx, int cy, int rx, int ry, int look, bool sparkle) {
+  fillEllipse(cx, cy, rx, ry);
+  int prx = rx / 2; if (prx < 1) prx = 1;
+  int pry = ry / 2; if (pry < 1) pry = 1;
+  u8g2.setDrawColor(0); fillEllipse(cx + look, cy, prx, pry);
+  if (sparkle) { u8g2.setDrawColor(1); u8g2.drawDisc(cx + look - 1, cy - 1, 1); }
+  u8g2.setDrawColor(1);
+}
+void eyeLine(int cx, int cy, int half) {
+  u8g2.drawLine(cx - half, cy, cx + half, cy);
+  u8g2.drawLine(cx - half + 1, cy + 1, cx + half - 1, cy + 1);
+}
+void browLine(int x1, int y1, int x2, int y2) {
+  u8g2.drawLine(x1, y1, x2, y2);
+  u8g2.drawLine(x1, y1 + 1, x2, y2 + 1);
+}
+void mouthSmile(int cx, int y, int half, int depth) { drawCurve(cx, y, half, depth, false); }
+void mouthFrown(int cx, int y, int half, int depth) { drawCurve(cx, y, half, depth, true); }
+void mouthOpen(int cx, int top, int hw, int h, int tongue) {
+  if (hw < 1) hw = 1; if (h < 1) h = 1;
+  for (int dy = 0; dy <= h; dy++) {
+    float f = (float)dy / (float)h;
+    int dx = (int)(hw * sqrtf(1.0f - f * f) + 0.5f);
+    u8g2.drawHLine(cx - dx, top + dy, 2 * dx + 1);
+  }
+  if (tongue) { u8g2.setDrawColor(0); fillEllipse(cx, top + h - 1, hw / 2, h / 4 > 0 ? h / 4 : 1); u8g2.setDrawColor(1); }
+}
+void mouthWave(int cx, int cy, int half, int amp) {
+  int px = cx - half, py = cy;
+  for (int x = -half + 1; x <= half; x++) {
+    int y = cy + (int)(amp * sinf((float)x * 0.9f));
+    u8g2.drawLine(px, py, cx + x, y); px = cx + x; py = y;
+  }
+}
+void tearDrop(int x, int y, int s) {
+  u8g2.drawTriangle(x - s, y, x, y - s * 2, x + s, y);
+  fillEllipse(x, y + 1, s, s + 1);
+}
+void iconPeace(int x, int y) {
+  fillEllipse(x, y + 5, 5, 4);
+  u8g2.drawLine(x - 1, y + 2, x - 5, y - 7);
+  u8g2.drawLine(x + 1, y + 2, x + 5, y - 7);
+  u8g2.drawLine(x - 4, y + 5, x - 8, y + 2);
+  u8g2.setDrawColor(0); u8g2.drawLine(x - 2, y + 5, x + 3, y + 5); u8g2.setDrawColor(1);
+}
+void iconThumb(int x, int y) {
+  fillEllipse(x, y + 4, 6, 5);
+  fillEllipse(x - 5, y - 3, 2, 5);
+  u8g2.setDrawColor(0);
+  u8g2.drawLine(x - 2, y + 2, x + 3, y + 2);
+  u8g2.drawLine(x - 1, y + 5, x + 3, y + 5);
+  u8g2.setDrawColor(1);
+}
+void iconLove(int x, int y) {
+  fillEllipse(x, y + 5, 5, 4);
+  u8g2.drawLine(x - 2, y + 3, x - 7, y - 1);
+  u8g2.drawLine(x - 1, y + 2, x - 1, y - 7);
+  u8g2.drawLine(x + 3, y + 3, x + 6, y - 5);
+  fillEllipse(x + 3, y - 11, 2, 2); fillEllipse(x + 7, y - 11, 2, 2);
+  u8g2.drawTriangle(x + 1, y - 9, x + 9, y - 9, x + 5, y - 5);
+}
+void drawFace(FaceId f, unsigned long now) {
+  bool blink = ((now + 1100UL) % 4300UL) < 130UL;
+  int look = (int)(sinf((float)now / 1100.0f) * 1.5f);
+  int lx = 40, rx = 88, ey = 24;
+  switch (f) {
+    case FACE_CALM: {
+      int br = (int)(sinf((float)now / 1700.0f) * 1.0f);
+      drawCurve(lx, ey - 2, 7, 4, false); drawCurve(rx, ey - 2, 7, 4, false);
+      mouthSmile(64, 45 + br, 11, 4);
+    } break;
+    case FACE_WINK:
+      eyeOpen(lx, ey, 7, 8, look, true);
+      drawCurve(rx, ey + 1, 7, 4, true);
+      mouthSmile(64, 44, 12, 5);
+      break;
+    case FACE_TOUCHED:
+      eyeOpen(lx, ey, 8, 9, look / 2, true); eyeOpen(rx, ey, 8, 9, look / 2, true);
+      browLine(lx - 8, 18, lx + 5, 13); browLine(rx + 8, 18, rx - 5, 13);
+      mouthSmile(64, 45, 8, 3);
+      u8g2.drawDisc(lx - 5, ey + 10, 1); u8g2.drawDisc(rx + 5, ey + 10, 1);
+      break;
+    case FACE_GRIN:
+      drawCurve(lx, ey + 2, 7, 4, true); drawCurve(rx, ey + 2, 7, 4, true);
+      mouthOpen(64, 41, 13, 10, 1);
+      break;
+    case FACE_BEAM:
+      drawCurve(lx, ey + 1, 8, 5, true); drawCurve(rx, ey + 1, 8, 5, true);
+      mouthOpen(64, 38, 17, 13, 1);
+      u8g2.setDrawColor(0); u8g2.drawHLine(66 - 11, 43, 22); u8g2.setDrawColor(1);
+      break;
+    case FACE_SUSPICIOUS:
+      if (blink) { eyeLine(lx, ey, 7); eyeLine(rx, ey, 7); }
+      else { eyeOpen(lx, ey, 6, 7, 2, false); fillEllipse(rx, ey + 1, 7, 3); u8g2.setDrawColor(0); fillEllipse(rx + 1, ey + 1, 3, 1); u8g2.setDrawColor(1); }
+      browLine(lx - 8, 16, lx + 7, 15); browLine(rx + 8, 15, rx - 3, 10);
+      u8g2.drawLine(54, 46, 73, 44);
+      break;
+    case FACE_CRAZY: {
+      int wob = (int)(sinf((float)now / 90.0f) * 1.5f);
+      eyeOpen(lx + wob, ey, 9, 10, (int)(look * 2), true);
+      eyeOpen(rx - wob, ey, 5, 6, -look, false);
+      mouthWave(64, 45, 14, 3);
+      fillEllipse(64, 49, 4, 3);
+    } break;
+    case FACE_PAIN:
+      u8g2.drawLine(lx - 7, ey - 6, lx + 5, ey); u8g2.drawLine(lx - 7, ey + 6, lx + 5, ey);
+      u8g2.drawLine(rx + 7, ey - 6, rx - 5, ey); u8g2.drawLine(rx + 7, ey + 6, rx - 5, ey);
+      mouthWave(64, 46, 12, 3);
+      break;
+    case FACE_ANNOYED:
+      browLine(lx - 8, 14, lx + 6, 19); browLine(rx + 8, 14, rx - 6, 19);
+      eyeOpen(lx, ey, 6, 3, look, false); eyeOpen(rx, ey, 6, 3, look, false);
+      u8g2.drawRFrame(64 - 11, 43, 22, 7, 2);
+      for (int i = -4; i <= 4; i += 4) u8g2.drawVLine(64 + i, 44, 5);
+      break;
+    case FACE_SAD:
+      browLine(lx - 8, 18, lx + 5, 13); browLine(rx + 8, 18, rx - 5, 13);
+      eyeOpen(lx, ey, 6, 7, 0, false); eyeOpen(rx, ey, 6, 7, 0, false);
+      mouthFrown(64, 47, 11, 5);
+      break;
+    case FACE_CRY: {
+      drawCurve(lx, ey - 1, 7, 4, false); drawCurve(rx, ey - 1, 7, 4, false);
+      browLine(lx - 8, 17, lx + 5, 12); browLine(rx + 8, 17, rx - 5, 12);
+      int ty = 30 + (int)((now / 45UL) % 14UL);
+      tearDrop(lx - 3, ty, 2); tearDrop(rx + 3, ty + 5, 2);
+      mouthOpen(64, 43, 10, 10, 1);
+    } break;
+    case FACE_ANGRY: {
+      browLine(lx - 8, 12, lx + 7, 19); browLine(rx + 8, 12, rx - 7, 19);
+      eyeOpen(lx, ey, 6, 3, look, false); eyeOpen(rx, ey, 6, 3, look, false);
+      mouthFrown(64, 46, 11, 4);
+      int sy = 34 + (int)(sinf((float)now / 220.0f) * 2.0f);
+      u8g2.drawCircle(9, sy, 3); u8g2.drawCircle(119, sy + 3, 3);
+    } break;
+    case FACE_TEAR: {
+      browLine(lx - 8, 18, lx + 5, 13); browLine(rx + 8, 18, rx - 5, 13);
+      eyeOpen(lx, ey, 7, 8, 0, true); eyeOpen(rx, ey, 7, 8, 0, true);
+      int ty2 = 32 + (int)((now / 55UL) % 13UL);
+      tearDrop(rx - 2, ty2, 2);
+      mouthFrown(64, 47, 10, 4);
+    } break;
+    case FACE_PLEAD:
+      eyeOpen(lx, ey, 8, 10, look / 2, true); eyeOpen(rx, ey, 8, 10, look / 2, true);
+      browLine(lx - 8, 17, lx + 5, 11); browLine(rx + 8, 17, rx - 5, 11);
+      drawCurve(64, 47, 5, 3, true);
+      break;
+    case FACE_VICTORY:
+      drawCurve(30, 26, 7, 4, true); drawCurve(70, 26, 7, 4, true);
+      mouthSmile(50, 44, 10, 4);
+      iconPeace(108, 44);
+      break;
+    case FACE_THUMB:
+      eyeOpen(30, ey, 7, 8, look, false); eyeOpen(70, ey, 7, 8, look, false);
+      mouthOpen(50, 41, 10, 8, 1);
+      iconThumb(108, 43);
+      break;
+    case FACE_LOVE:
+      eyeOpen(30, ey, 7, 8, look, true); drawCurve(70, 26, 7, 4, true);
+      mouthSmile(50, 44, 10, 4);
+      iconLove(106, 45);
+      break;
+    case FACE_SICK: {
+      browLine(lx - 8, 17, lx + 5, 12); browLine(rx + 8, 17, rx - 5, 12);
+      eyeLine(lx, ey + 1, 6); eyeLine(rx, ey + 1, 6);
+      mouthWave(64, 46, 10, 2);
+      u8g2.drawLine(70, 45, 94, 38); fillEllipse(97, 37, 3, 3);
+      u8g2.setDrawColor(0); fillEllipse(97, 37, 1, 1); u8g2.setDrawColor(1);
+      tearDrop(18, 14 + (int)((now / 80UL) % 6UL), 2);
+    } break;
+    case FACE_SMILE:
+    default:
+      if (blink) { eyeLine(lx, ey, 7); eyeLine(rx, ey, 7); }
+      else { eyeOpen(lx, ey, 7, 8, look, false); eyeOpen(rx, ey, 7, 8, look, false); }
+      mouthSmile(64, 44, 12, 5);
+      break;
+  }
+}
+int faceFromName(const String& n) {
+  if (n == "smile") return FACE_SMILE;
+  if (n == "calm") return FACE_CALM;
+  if (n == "wink") return FACE_WINK;
+  if (n == "touched") return FACE_TOUCHED;
+  if (n == "grin") return FACE_GRIN;
+  if (n == "beam") return FACE_BEAM;
+  if (n == "suspicious") return FACE_SUSPICIOUS;
+  if (n == "crazy") return FACE_CRAZY;
+  if (n == "pain") return FACE_PAIN;
+  if (n == "annoyed") return FACE_ANNOYED;
+  if (n == "sad") return FACE_SAD;
+  if (n == "cry") return FACE_CRY;
+  if (n == "angry") return FACE_ANGRY;
+  if (n == "tear") return FACE_TEAR;
+  if (n == "plead") return FACE_PLEAD;
+  if (n == "victory") return FACE_VICTORY;
+  if (n == "thumb") return FACE_THUMB;
+  if (n == "love") return FACE_LOVE;
+  if (n == "sick") return FACE_SICK;
+  return -1;
 }
 void oledFace() {
-  if (millis() < 10000) {
+  unsigned long now = millis();
+  bool faceOnly = staMode && WiFi.status() == WL_CONNECTED && wifiUpSince > 0 && (now - wifiUpSince >= 60000UL);
+  if (!faceOnly && now < 10000) {
     u8g2.clearBuffer();
     u8g2.setFont(u8g2_font_helvB14_tf); u8g2.drawStr(0, 15, "ROBOT S3");
     u8g2.setFont(u8g2_font_6x10_tf);
@@ -262,22 +464,24 @@ void oledFace() {
     u8g2.drawStr(0, 62, FW_VERSION);
     u8g2.sendBuffer(); return;
   }
-  int mode = 0;
-  unsigned long now = millis();
-  if (relaxed) mode = 2;
-  else if (now < exprFlashUntil) mode = (exprFlash == 1) ? 4 : 3;
-  else if (gait.active || poseAnim.active || motion.active || partyActive) mode = 1;
-  else if (!demoMode && lastCmdMs > 0 && now - lastCmdMs >= RELAX_IDLE_MS) mode = 2;
-  bool blink = (mode == 0 || mode == 1) && ((now % 3200) < 130);
+  FaceId fid = FACE_SMILE;
+  if (manualFace >= 0 && now < manualFaceUntil) fid = (FaceId)manualFace;
+  else {
+    if (manualFace >= 0) manualFace = -1;
+    if (relaxed) fid = FACE_CALM;
+    else if (partyActive) fid = FACE_CRAZY;
+    else if (now < exprFlashUntil) fid = (exprFlash == 1) ? FACE_WINK : FACE_VICTORY;
+    else if (gait.active || motion.active || poseAnim.active || nb.active) fid = FACE_GRIN;
+    else fid = FACE_SMILE;
+  }
   u8g2.clearBuffer();
-  drawEye(38, mode, blink);
-  drawEye(90, mode, blink);
-  drawMouth(mode);
-  if (mode == 2) { u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(104, 12, "Z"); u8g2.drawStr(96, 20, "z"); }
-  float v = readBatteryV();
-  char buf[40];
-  snprintf(buf, sizeof(buf), "%s %.1fV %d%%", myIp.c_str(), v, batteryPct(v));
-  u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(0, 62, buf);
+  drawFace(fid, now);
+  if (!faceOnly) {
+    float v = readBatteryV();
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%s %.1fV %d%%", myIp.c_str(), v, batteryPct(v));
+    u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(0, 62, buf);
+  }
   u8g2.sendBuffer();
 }
 // ---- OTA auto qua GitHub Pages: doc manifest.json (version), tai fw/firmware.bin qua HTTPS ----
@@ -901,6 +1105,26 @@ void handleListen() {
   server.send(ok ? 200 : 502, "application/json", js);
 }
 
+void handleFace() {
+  if (needAuth()) return;
+  String body = server.arg("plain"); String nm = "";
+  unsigned long ms = 8000UL;
+  if (body.length()) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, body)) {
+      nm = doc["face"] | "";
+      unsigned long dm = doc["ms"] | 8000UL;
+      if (dm < 200UL) dm = 200UL; if (dm > 600000UL) dm = 600000UL;
+      ms = dm;
+    }
+  }
+  if (nm.length() == 0) nm = server.arg("face");
+  if (nm == "auto") { manualFace = -1; manualFaceUntil = 0; server.send(200, "application/json", "{\"ok\":true,\"face\":\"auto\"}"); return; }
+  int fid = faceFromName(nm);
+  if (fid < 0) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"face name\"}"); return; }
+  manualFace = fid; manualFaceUntil = millis() + ms;
+  server.send(200, "application/json", "{\"ok\":true,\"face\":\"" + nm + "\"}");
+}
 void setupWiFiAndServer() {
   prefs.begin("robotcfg", false);
   String ssid = prefs.getString("ssid", "");
@@ -910,7 +1134,7 @@ void setupWiFiAndServer() {
     WiFi.mode(WIFI_STA); WiFi.begin(ssid.c_str(), pass.c_str());
     unsigned long t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) delay(250);
-    if (WiFi.status() == WL_CONNECTED) { staMode = true; myIp = WiFi.localIP().toString(); MDNS.begin("robot-s3"); MDNS.addService("http", "tcp", 80); }
+    if (WiFi.status() == WL_CONNECTED) { staMode = true; myIp = WiFi.localIP().toString(); MDNS.begin("robot-s3"); MDNS.addService("http", "tcp", 80); wifiUpSince = millis(); }
   }
   if (!staMode) { WiFi.mode(WIFI_AP); WiFi.softAP("RobotS3-Setup"); myIp = WiFi.softAPIP().toString(); }
   server.on("/", HTTP_GET, handleRoot);
@@ -926,6 +1150,7 @@ void setupWiFiAndServer() {
   server.on("/api/stop", HTTP_POST, handleStop);
   server.on("/api/stream", HTTP_POST, handleStream);
   server.on("/api/motion", HTTP_POST, handleMotion);
+  server.on("/api/face", HTTP_POST, handleFace);
   server.on("/api/stt", HTTP_POST, handleStt);
   server.on("/api/listen", HTTP_POST, handleListen);
   server.on("/api/mode", HTTP_POST, handleMode);
@@ -949,6 +1174,7 @@ void loop() {
   float dt = (now - lastMs) / 1000.0f; lastMs = now;
   if (dt < 0) dt = 0; if (dt > 0.1f) dt = 0.1f;
   server.handleClient();
+  if (WiFi.status() == WL_CONNECTED) { if (wifiUpSince == 0) wifiUpSince = millis(); } else wifiUpSince = 0;
   if (gait.stream && gait.active && now - lastStreamMs > 350) { gait.stopping = true; gait.ampTarget = 0.0f; }
   if (nb.active) neutralUpdate(dt);
   else if (motion.active) motionUpdate(dt);
@@ -979,9 +1205,10 @@ void loop() {
     }
   }
   if (!relaxed && !gait.active && !motion.active && !poseAnim.active && !partyActive && !nb.active && modeStr != "ota" && now - lastCmdMs >= RELAX_IDLE_MS) {
-    for (int i = 0; i < 4; i++) applyUs(i, 1500);
-    relaxServos();
+    // Truoc khi relax: luon ve center [1500,1500,1500,1500] bang neutral blend, sau do moi ngat servo.
+    requestNeutral(ACT_RELAX);
+    modeStr = "relax";
     demoMode = false;
   }
-  if (now - lastOledMs >= 250) { lastOledMs = now; oledFace(); }
+  if (now - lastOledMs >= 80) { lastOledMs = now; oledFace(); }
 }
