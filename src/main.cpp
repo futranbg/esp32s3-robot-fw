@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw1.0.1 (auto asym theo huong + OTA auto + mode relax/party/ota + moi action bat dau 1500x4 + direct Google STT) — gait onboard + stream RC + remote web + OLED
+// Robot ESP32-S3 fw1.0.3 (smooth motion PCHIP + auto asym cho JSON motion) (auto asym theo huong + OTA auto + mode relax/party/ota + moi action bat dau 1500x4 + direct Google STT) — gait onboard + stream RC + remote web + OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -46,9 +46,10 @@ unsigned long lastStreamMs = 0;
 unsigned long exprFlashUntil = 0;
 int exprFlash = 0;
 String modeStr = "idle";
-const char* FW_VERSION = "1.0.2";
+const char* FW_VERSION = "1.0.3";
 const float ASYM_FWD = 0.02f;   // hieu chuan sine-asym: di tien
 const float ASYM_BWD = -0.12f;  // di lui
+const float MOTION_MAX_SLEW = 8000.0f; // us/giay: gioi han toc do servo khi phat motion JSON
 const char* OTA_MANIFEST_URL = "https://futranbg.github.io/esp32s3-robot-fw/manifest.json";
 const char* OTA_FIRMWARE_URL = "https://futranbg.github.io/esp32s3-robot-fw/fw/firmware.bin";
 bool partyActive = false;
@@ -78,12 +79,13 @@ struct Gait {
 } gait;
 struct PoseAnim { bool active=false; float t=0; int from[4]; int to[4]; } poseAnim;
 // ---- Motion file player (JSON keyframes) ----
-struct MFrame { float t; int us[4]; };
+struct MFrame { float t; int us[4]; float m[4]; };
 struct Motion {
   bool active = false;
   float t = 0; float dur = 0;
   int loops = 0; int loopsDone = 0;
   String name = "-";
+  float asym = ASYM_FWD;
   std::vector<MFrame> fr;
 } motion;
 // ---- Che do hoat dong + moi action bat dau bang 1500,1500,1500,1500 ----
@@ -413,27 +415,76 @@ void partyUpdate(float dt) {
   applyUs(2, 1500 + (int)(500.0f * s));
   applyUs(3, 1500 - (int)(500.0f * s));
 }
+// Smooth motion engine: PCHIP cubic interpolation + auto asym + slew limit
+void computeMotionSlopes() {
+  int n = motion.fr.size();
+  if (n < 2) return;
+  for (int i = 0; i < n; i++) {
+    for (int j = 0; j < 4; j++) {
+      if (i == 0) {
+        float h = motion.fr[1].t - motion.fr[0].t; if (h < 0.0001f) h = 0.0001f;
+        motion.fr[0].m[j] = (motion.fr[1].us[j] - motion.fr[0].us[j]) / h;
+      } else if (i == n - 1) {
+        float h = motion.fr[n-1].t - motion.fr[n-2].t; if (h < 0.0001f) h = 0.0001f;
+        motion.fr[n-1].m[j] = (motion.fr[n-1].us[j] - motion.fr[n-2].us[j]) / h;
+      } else {
+        float hp = motion.fr[i].t - motion.fr[i-1].t; if (hp < 0.0001f) hp = 0.0001f;
+        float hn = motion.fr[i+1].t - motion.fr[i].t; if (hn < 0.0001f) hn = 0.0001f;
+        float dp = (motion.fr[i].us[j] - motion.fr[i-1].us[j]) / hp;
+        float dn = (motion.fr[i+1].us[j] - motion.fr[i].us[j]) / hn;
+        if (dp * dn <= 0.0f) motion.fr[i].m[j] = 0.0f;
+        else {
+          float w1 = 2.0f * hn + hp, w2 = hn + 2.0f * hp;
+          motion.fr[i].m[j] = (w1 + w2) / (w1 / dp + w2 / dn);
+        }
+      }
+    }
+  }
+}
 void motionUpdate(float dt) {
   if (!motion.active || motion.fr.empty()) return;
+  if (dt > 0.05f) dt = 0.05f;
   motion.t += dt;
+  int n = motion.fr.size();
+  float out[4];
+  bool finishing = false;
   if (motion.t >= motion.dur) {
     motion.loopsDone++;
     if (motion.loops == 0 || motion.loopsDone > motion.loops) {
-      motion.active = false;
-      MFrame &last = motion.fr.back();
-      for (int i = 0; i < 4; i++) applyUs(i, last.us[i]);
-      return;
-    }
-    motion.t -= motion.dur;
+      motion.active = false; finishing = true;
+      for (int i = 0; i < 4; i++) out[i] = motion.fr.back().us[i];
+    } else motion.t -= motion.dur;
   }
-  int n = motion.fr.size();
-  int idx = 0;
-  while (idx + 1 < n && motion.fr[idx + 1].t <= motion.t) idx++;
-  if (idx + 1 >= n) { MFrame &last = motion.fr.back(); for (int i = 0; i < 4; i++) applyUs(i, last.us[i]); return; }
-  MFrame &a = motion.fr[idx]; MFrame &b = motion.fr[idx + 1];
-  float span = b.t - a.t; if (span < 0.0001f) span = 0.0001f;
-  float f = (motion.t - a.t) / span; if (f < 0) f = 0; if (f > 1) f = 1;
-  for (int i = 0; i < 4; i++) applyUs(i, a.us[i] + (int)((b.us[i] - a.us[i]) * f));
+  if (!finishing) {
+    int idx = 0;
+    while (idx + 1 < n && motion.fr[idx + 1].t <= motion.t) idx++;
+    if (idx + 1 >= n) { for (int i = 0; i < 4; i++) out[i] = motion.fr.back().us[i]; }
+    else {
+      MFrame &a = motion.fr[idx]; MFrame &b = motion.fr[idx + 1];
+      float span = b.t - a.t; if (span < 0.0001f) span = 0.0001f;
+      float s = (motion.t - a.t) / span; if (s < 0) s = 0; if (s > 1) s = 1;
+      float s2 = s * s, s3 = s2 * s;
+      float h00 = 2.0f*s3 - 3.0f*s2 + 1.0f;
+      float h10 = s3 - 2.0f*s2 + s;
+      float h01 = -2.0f*s3 + 3.0f*s2;
+      float h11 = s3 - s2;
+      for (int i = 0; i < 4; i++)
+        out[i] = h00*a.us[i] + h10*span*a.m[i] + h01*b.us[i] + h11*span*b.m[i];
+    }
+  }
+  int maxStep = (int)(MOTION_MAX_SLEW * dt);
+  if (maxStep < 1) maxStep = 1;
+  for (int i = 0; i < 4; i++) {
+    float u = out[i];
+    if (i == 0) u = 1500.0f + (u - 1500.0f) * (1.0f + motion.asym);
+    else if (i == 1) u = 1500.0f + (u - 1500.0f) * (1.0f - motion.asym);
+    int target = (int)(u >= 0.0f ? u + 0.5f : u - 0.5f);
+    if (finishing) { applyUs(i, target); continue; }
+    int cur = servoUs[i];
+    if (target > cur + maxStep) target = cur + maxStep;
+    if (target < cur - maxStep) target = cur - maxStep;
+    applyUs(i, target);
+  }
 }
 void handleMotion() {
   if (needAuth()) return;
@@ -450,8 +501,11 @@ void handleMotion() {
     motion.fr.push_back(mf);
   }
   if (motion.fr.size() < 2) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"too few frames\"}"); return; }
+  computeMotionSlopes();
   motion.name = doc["name"] | String("motion");
   motion.loops = doc["loop"] | 0;
+  motion.asym = doc["asym"] | ASYM_FWD;
+  if (motion.asym > 0.4f) motion.asym = 0.4f; if (motion.asym < -0.4f) motion.asym = -0.4f;
   motion.dur = motion.fr.back().t;
   motion.t = 0; motion.loopsDone = 0; motion.active = false;
   requestNeutral(ACT_MOTION);

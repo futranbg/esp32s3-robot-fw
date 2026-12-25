@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 — fw1.0.2 face-sleep fix",
-  "version": "1.0.2",
+  "name": "Robot ESP32-S3 — fw1.0.3 smooth motion engine PCHIP+auto asym",
+  "version": "1.0.3",
   "new_install_prompt_erase": false,
   "builds": [
     {
