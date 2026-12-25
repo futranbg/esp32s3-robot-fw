@@ -47,12 +47,12 @@ button:disabled{opacity:.5}
   <div class="stat"><div class="k">THRESHOLD (hiệu dụng)</div><div class="v" id="vThr">—</div></div>
   <div class="stat"><div class="k">SAMPLES / AGE</div><div class="v" id="vSamples">—</div></div>
  </div>
- <div class="buttons"><button id="bCal">Hiệu chỉnh 10s</button><button id="bPause">Tạm dừng</button><button id="bFull">Toàn màn hình</button></div>
+ <div class="buttons"><button id="bCal">Hiệu chỉnh 10s</button><button id="bCsi">Tắt CSI</button><button id="bPause">Tạm dừng</button><button id="bFull">Toàn màn hình</button></div>
  <div class="note">Radar 1 link: chỉ phát hiện chuyển động, <b>không có hướng hay khoảng cách</b>. Vệt quét chạy theo <b>thời gian</b>; không có chấm mục tiêu giả. Robot đang chạy thì cảm biến tạm nghỉ. Mắt OLED đảo qua lại chỉ là biểu cảm.</div>
 </div>
 <div class="card"><div class="chartTitle"><span>METRIC 60 GIÂY</span><span id="chartInfo">—</span></div><canvas id="chart" width="480" height="150"></canvas></div>
 <div class="card"><div class="chartTitle"><span>WATERFALL 32 DẢI SUBCARRIER</span><span>Δ% / baseline (±35% full scale, mới nhất ở dưới)</span></div><canvas id="wf" width="480" height="240"></canvas><div class="legend"><span style="color:#3d9cff">▼ giảm</span><span>0</span><span style="color:#ff6a3d">tăng ▲</span></div></div>
-<div class="note" style="text-align:center">RobotS3 · fw1.2.1 · LAN only</div>
+<div class="note" style="text-align:center">RobotS3 · fw1.2.2 · LAN only</div>
 </div><div id="toast"></div>
 <script>
 (function(){
@@ -79,9 +79,10 @@ function updateUI(){
  if(!data)return;
  var thrEff=Math.max(data.thr||0,(data.baseline||0)*3);
  stateEl.textContent=paused?'TẠM DỪNG':stateText();
- stateEl.style.color=paused?'#ffb454':data.busy?'#ffb454':data.calib?'#ffb454':(data.motion||data.present||data.glance)?'#ff5d3a':'#39ffb0';
+ stateEl.style.color=paused?'#ffb454':data.enabled===false?'#7da6b8':data.busy?'#ffb454':data.calib?'#ffb454':(data.motion||data.present||data.glance)?'#ff5d3a':'#39ffb0';
  subEl.textContent=paused?'đã tạm dừng poll':'age '+data.age_ms+' ms · samples '+data.samples;
- document.getElementById('eyeText').textContent='MẮT OLED: '+(paused?'TẠM DỪNG':data.busy?'NGHỈ (ROBOT ĐANG CHẠY)':data.calib?'—':((data.motion||data.present)?'ĐANG NGÓ + CHỚP':(data.glance?'ĐANG NGÓ (ĐỈNH NGẮN)':'BÌNH THƯỜNG')));
+ document.getElementById('eyeText').textContent='MẮT OLED: '+(paused?'TẠM DỪNG':data.enabled===false?'CSI ĐANG TẮT':data.busy?'NGHỈ (ROBOT ĐANG CHẠY)':data.calib?'—':((data.motion||data.present)?'ĐANG NGÓ + CHỚP':(data.glance?'ĐANG NGÓ (ĐỈNH NGẮN)':'BÌNH THƯỜNG')));
+ var bCsi=document.getElementById('bCsi'); if(bCsi) bCsi.textContent=(data.enabled===false)?'Bật CSI':'Tắt CSI';
  document.getElementById('vMetric').textContent=tal(data.metric);
  document.getElementById('vBase').textContent=tal(data.baseline);
  document.getElementById('vThr').textContent=tal(thrEff);
@@ -196,6 +197,16 @@ document.getElementById('bPause').addEventListener('click',function(){
  paused=!paused;this.textContent=paused?'Tiếp tục':'Tạm dừng';
  if(paused){clearTimeout(timer);updateUI();toast('Đã tạm dừng nhận dữ liệu');}
  else{poll();toast('Đang nhận dữ liệu trở lại');}
+});
+document.getElementById('bCsi').addEventListener('click',async function(){
+ var b=this, want=!(data&&data.enabled===false);
+ b.disabled=true;
+ try{
+  var r=await fetch('/api/sense',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:want})});
+  if(r.ok){var j=await r.json();data=j;updateUI();toast(want?'Đã bật lại dịch vụ CSI':'Đã tắt dịch vụ CSI — cảm biến nghỉ');}
+  else {var t=await r.text();toast('Lỗi '+r.status+' '+t.slice(0,60));}
+ }catch(e){toast('Mất kết nối');}
+ b.disabled=false;
 });
 document.getElementById('bFull').addEventListener('click',function(){
  if(document.documentElement.requestFullscreen)document.documentElement.requestFullscreen().catch(function(){toast('Không hỗ trợ toàn màn hình');});
