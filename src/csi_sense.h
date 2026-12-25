@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-// Wi-Fi CSI presence/motion sensing (fw1.1.0)
+// Wi-Fi CSI presence/motion sensing + radar bins (fw1.2.0)
 void csiSenseBegin();
 void csiSenseLoop();
 void csiSenseSetBusy(bool busy);
@@ -13,3 +13,4 @@ void csiSenseSetHoldMs(uint32_t ms);
 void csiSenseSetThr(float thr);
 bool csiSenseStartCalib(uint32_t ms = 10000);
 String csiSenseJson();
+String csiRadarJson();

@@ -66,3 +66,10 @@ Namespace `csisense`: `en` (bool), `thr` (float), `hold_ms` (uint32), `cal` (boo
 
 - CI PR chỉ build + kiểm tra firmware.bin, **không** commit bins, **không** tạo release, **không** đổi web flasher.
 - Live test (chỉ sau khi Sếp duyệt merge/OTA): `/api/status` tương thích + `fw:1.1.0`; `/api/sensing` samples tăng ~100/5 s; calibrate → `thr>0`, `baseline≈metric`; người đi 1–3 m → motion/present trong ≤3 s; phòng trống 120 s không false motion; `POST /api/walk` → `busy:true`, không tự trigger; NVS giữ sau reboot; không lỗi regression status/servo/play/WS :81/MCP `robot_status`.
+
+## fw1.2.0 — radar 1 link
+
+- GET /api/radar (needAuth): adds enabled, ready, ts, calib, bins:32, delta[32]; 32 bins from 64 L-LTF subcarriers; per-bin EMA baseline learned when not present; frozen while present.
+- GET /radar: 1-link radar page (embedded, no CDN), explicit KHONG CO HUONG label; 10 Hz polling; stops when tab hidden.
+- OLED FACE_WATCH: eyes glance +/-3.5 px + blink when idle and present/motion; never writes servos.
+- busy clears present/motion to avoid stale flags after motion.

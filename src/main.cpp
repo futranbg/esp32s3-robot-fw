@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw1.1.1 (fw1.1.0 + X-Robot-Token header collection + OLED face 1.2x) — gait onboard + stream RC + remote web + OLED
+// Robot ESP32-S3 fw1.2.0 (fw1.1.1 + radar CSI 1-link /radar + 32-bin delta + OLED watch eyes) — gait onboard + stream RC + remote web + OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -20,6 +20,7 @@
 #include <WebSocketsServer.h>
 #include "motion_lib_generated.h"
 #include "csi_sense.h"
+#include "radar_html.h"
 
 const int servoPins[4] = {4, 5, 6, 7};
 const int PWM_FREQ = 50;
@@ -67,7 +68,7 @@ unsigned long wifiUpSince = 0;
 int manualFace = -1;
 unsigned long manualFaceUntil = 0;
 String modeStr = "idle";
-const char* FW_VERSION = "1.1.1";
+const char* FW_VERSION = "1.2.0";
 const float ASYM_FWD = 0.02f;   // hieu chuan sine-asym: di tien
 const float ASYM_BWD = -0.12f;  // di lui
 const float MOTION_SPEED_US = 800.0f; // us/giay: toc do co dinh khi phat motion JSON (bo qua timestamp)
@@ -246,7 +247,7 @@ String gaitStateStr() {
   return s + " " + String(half) + "/" + String(gait.totalSteps);
 }
 // ---- OLED expressive face renderer (128x64 SH1106), face scaled 1.2x ----
-enum FaceId { FACE_SMILE=0, FACE_CALM, FACE_WINK, FACE_TOUCHED, FACE_GRIN, FACE_BEAM, FACE_SUSPICIOUS, FACE_CRAZY, FACE_PAIN, FACE_ANNOYED, FACE_SAD, FACE_CRY, FACE_ANGRY, FACE_TEAR, FACE_PLEAD, FACE_VICTORY, FACE_THUMB, FACE_LOVE, FACE_SICK };
+enum FaceId { FACE_SMILE=0, FACE_CALM, FACE_WINK, FACE_TOUCHED, FACE_GRIN, FACE_BEAM, FACE_SUSPICIOUS, FACE_CRAZY, FACE_PAIN, FACE_ANNOYED, FACE_SAD, FACE_CRY, FACE_ANGRY, FACE_TEAR, FACE_PLEAD, FACE_VICTORY, FACE_THUMB, FACE_LOVE, FACE_SICK, FACE_WATCH };
 const float FACE_SCALE = 1.2f;
 int faceSx(int x) { return 64 + (int)lroundf(((float)x - 64.0f) * FACE_SCALE); }
 int faceSy(int y) { return 32 + (int)lroundf(((float)y - 32.0f) * FACE_SCALE); }
@@ -463,6 +464,13 @@ void drawFace(FaceId f, unsigned long now) {
       mouthSmile(50, 44, 10, 4);
       iconLove(106, 45);
       break;
+    case FACE_WATCH: {
+      int wlook = (int)(sinf((float)now / 260.0f) * 3.5f);
+      bool wblink = ((now + 700UL) % 2800UL) < 140UL;
+      if (wblink) { eyeLine(lx, ey, 8); eyeLine(rx, ey, 8); }
+      else { eyeOpen(lx, ey, 8, 9, wlook, true); eyeOpen(rx, ey, 8, 9, wlook, true); }
+      mouthSmile(64, 44, 10, 4);
+    } break;
     case FACE_SICK: {
       browLine(lx - 8, 17, lx + 5, 12); browLine(rx + 8, 17, rx - 5, 12);
       eyeLine(lx, ey + 1, 6); eyeLine(rx, ey + 1, 6);
@@ -529,7 +537,10 @@ void oledFace() {
   if (manualFace >= 0 && now < manualFaceUntil) fid = (FaceId)manualFace;
   else {
     if (manualFace >= 0) manualFace = -1;
-    if (relaxed) fid = FACE_CALM;
+    bool robotBusy = gait.active || motion.active || seqActive || poseAnim.active || partyActive || nb.active || otaBusy || otaPending || (demoMode && !relaxed);
+    bool csiWatch = csiSenseEnabled() && !robotBusy && (csiSensePresent() || csiSenseMotion());
+    if (csiWatch) fid = FACE_WATCH;
+    else if (relaxed) fid = FACE_CALM;
     else if (partyActive) fid = FACE_CRAZY;
     else if (now < exprFlashUntil) fid = (exprFlash == 1) ? FACE_WINK : FACE_VICTORY;
     else if (gait.active || motion.active || poseAnim.active || nb.active) fid = FACE_GRIN;
@@ -918,6 +929,14 @@ String statusJson() {
 void handleSensing() {
   if (needAuth()) return;
   server.send(200, "application/json", csiSenseJson());
+}
+void handleRadarPage() {
+  if (needAuth()) return;
+  server.send(200, "text/html; charset=utf-8", RADAR_HTML);
+}
+void handleRadar() {
+  if (needAuth()) return;
+  server.send(200, "application/json", csiRadarJson());
 }
 void handleSense() {
   if (needAuth()) return;
@@ -1426,6 +1445,8 @@ void setupWiFiAndServer() {
   server.on("/api/listen", HTTP_POST, handleListen);
   server.on("/api/mode", HTTP_POST, handleMode);
   server.on("/api/token", HTTP_GET, handleToken);
+  server.on("/radar", HTTP_GET, handleRadarPage);
+  server.on("/api/radar", HTTP_GET, handleRadar);
   server.on("/api/sensing", HTTP_GET, handleSensing);
   server.on("/api/sense", HTTP_POST, handleSense);
   server.on("/api/ota", HTTP_POST, handleOta);
