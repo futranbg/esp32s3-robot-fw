@@ -16,6 +16,8 @@ jobs:
           python-version: '3.11'
       - name: Install PlatformIO
         run: pip install --upgrade platformio
+      - name: Generate embedded motion library
+        run: python3 tools/gen_motion_lib.py
       - name: Build firmware
         run: pio run -e esp32-s3-devkitc-1
       - name: Collect bins

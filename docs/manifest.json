@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 — fw1.0.5 constant-speed + 19 expressive faces + OLED face-only after 60s",
-  "version": "1.0.5",
+  "name": "Robot ESP32-S3 — fw1.0.6 embedded 11 min-loop library + /api/play sequences + relax-after-motion fix",
+  "version": "1.0.6",
   "new_install_prompt_erase": false,
   "builds": [
     {
