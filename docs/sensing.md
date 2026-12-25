@@ -78,3 +78,7 @@ Namespace `csisense`: `en` (bool), `thr` (float), `hold_ms` (uint32), `cal` (boo
 
 - Adds glance flag to /api/radar (1.2 s after metric crosses effective threshold).
 - Watch face blink/glance made more visible; waterfall UI rescaled to +/-35%.
+
+## fw1.2.2
+
+- Radar page /radar adds Tat CSI / Bat CSI button calling POST /api/sense enabled.

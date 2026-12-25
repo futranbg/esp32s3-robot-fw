@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw1.2.1 (fw1.2.0 + clearer watch face + glance on threshold peak + tuned radar UI) — gait onboard + stream RC + remote web + OLED
+// Robot ESP32-S3 fw1.2.2 (fw1.2.1 + radar page CSI on/off button) — gait onboard + stream RC + remote web + OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -68,7 +68,7 @@ unsigned long wifiUpSince = 0;
 int manualFace = -1;
 unsigned long manualFaceUntil = 0;
 String modeStr = "idle";
-const char* FW_VERSION = "1.2.1";
+const char* FW_VERSION = "1.2.2";
 const float ASYM_FWD = 0.02f;   // hieu chuan sine-asym: di tien
 const float ASYM_BWD = -0.12f;  // di lui
 const float MOTION_SPEED_US = 800.0f; // us/giay: toc do co dinh khi phat motion JSON (bo qua timestamp)
