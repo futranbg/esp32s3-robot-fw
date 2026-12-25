@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw1.0.7 (fw1.0.6 + WebSocket port 81 + token auth: status push 4Hz, WS control play/motion/stop, HTTP Basic fallback) — gait onboard + stream RC + remote web + OLED
+// Robot ESP32-S3 fw1.1.0 (fw1.0.7 + Wi-Fi CSI sensing: /api/sensing /api/sense, ping gateway 20Hz, presence/motion flags) — gait onboard + stream RC + remote web + OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -19,6 +19,7 @@
 #include <esp_system.h>
 #include <WebSocketsServer.h>
 #include "motion_lib_generated.h"
+#include "csi_sense.h"
 
 const int servoPins[4] = {4, 5, 6, 7};
 const int PWM_FREQ = 50;
@@ -66,7 +67,7 @@ unsigned long wifiUpSince = 0;
 int manualFace = -1;
 unsigned long manualFaceUntil = 0;
 String modeStr = "idle";
-const char* FW_VERSION = "1.0.7";
+const char* FW_VERSION = "1.1.0";
 const float ASYM_FWD = 0.02f;   // hieu chuan sine-asym: di tien
 const float ASYM_BWD = -0.12f;  // di lui
 const float MOTION_SPEED_US = 800.0f; // us/giay: toc do co dinh khi phat motion JSON (bo qua timestamp)
@@ -869,11 +870,48 @@ void handleSave() {
 }
 String statusJson() {
   float v = readBatteryV();
-  char buf[560];
-  snprintf(buf, sizeof(buf), "{\"ip\":\"%s\",\"sta\":%s,\"demo\":%s,\"mode\":\"%s\",\"gait\":\"%s\",\"motion\":\"%s\",\"servo\":[%d,%d,%d,%d],\"batV\":%.2f,\"batPct\":%d,\"relaxed\":%s,\"otaBusy\":%s,\"fw\":\"%s\"}",
+  char buf[720];
+  snprintf(buf, sizeof(buf), "{\"ip\":\"%s\",\"sta\":%s,\"demo\":%s,\"mode\":\"%s\",\"gait\":\"%s\",\"motion\":\"%s\",\"servo\":[%d,%d,%d,%d],\"batV\":%.2f,\"batPct\":%d,\"relaxed\":%s,\"otaBusy\":%s,\"fw\":\"%s\",\"present\":%s,\"sensing_motion\":%s}",
            myIp.c_str(), staMode ? "true" : "false", demoMode ? "true" : "false", modeStr.c_str(), gaitStateStr().c_str(), motion.active ? motion.name.c_str() : "-",
-           servoUs[0], servoUs[1], servoUs[2], servoUs[3], v, batteryPct(v), relaxed ? "true" : "false", otaBusy ? "true" : "false", FW_VERSION);
+           servoUs[0], servoUs[1], servoUs[2], servoUs[3], v, batteryPct(v), relaxed ? "true" : "false", otaBusy ? "true" : "false", FW_VERSION,
+           csiSensePresent() ? "true" : "false", csiSenseMotion() ? "true" : "false");
   return String(buf);
+}
+void handleSensing() {
+  if (needAuth()) return;
+  server.send(200, "application/json", csiSenseJson());
+}
+void handleSense() {
+  if (needAuth()) return;
+  String body = server.arg("plain");
+  JsonDocument doc;
+  if (body.length() > 0 && deserializeJson(doc, body)) {
+    server.send(400, "application/json", "{\"ok\":false,\"err\":\"json\"}");
+    return;
+  }
+  bool hasEnabled = doc["enabled"].is<bool>();
+  bool enVal = doc["enabled"].as<bool>();
+  bool hasHold = !doc["hold_ms"].isNull();
+  long holdVal = doc["hold_ms"].as<long>();
+  if (hasHold && (!doc["hold_ms"].is<long>() || holdVal < 1000 || holdVal > 120000)) {
+    server.send(400, "application/json", "{\"ok\":false,\"err\":\"hold_ms\"}");
+    return;
+  }
+  bool hasThr = !doc["thr"].isNull();
+  float thrVal = doc["thr"].as<float>();
+  if (hasThr && (!doc["thr"].is<float>() || !(thrVal >= 0.001f && thrVal <= 5.0f))) {
+    server.send(400, "application/json", "{\"ok\":false,\"err\":\"thr\"}");
+    return;
+  }
+  bool calib = doc["calibrate"].is<bool>() && doc["calibrate"].as<bool>();
+  if (hasEnabled) csiSenseSetEnabled(enVal);
+  if (hasHold) csiSenseSetHoldMs((uint32_t)holdVal);
+  if (hasThr) csiSenseSetThr(thrVal);
+  if (calib && !csiSenseStartCalib(10000)) {
+    server.send(409, "application/json", "{\"ok\":false,\"err\":\"busy\"}");
+    return;
+  }
+  server.send(200, "application/json", csiSenseJson());
 }
 void handleStatus() { server.send(200, "application/json", statusJson()); }
 void handleToken() {
@@ -1327,7 +1365,7 @@ void setupWiFiAndServer() {
     WiFi.mode(WIFI_STA); WiFi.begin(ssid.c_str(), pass.c_str());
     unsigned long t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) delay(250);
-    if (WiFi.status() == WL_CONNECTED) { staMode = true; myIp = WiFi.localIP().toString(); MDNS.begin("robot-s3"); MDNS.addService("http", "tcp", 80); wifiUpSince = millis(); }
+    if (WiFi.status() == WL_CONNECTED) { staMode = true; myIp = WiFi.localIP().toString(); MDNS.begin("robot-s3"); MDNS.addService("http", "tcp", 80); wifiUpSince = millis(); WiFi.setSleep(false); csiSenseBegin(); }
   }
   if (!staMode) { WiFi.mode(WIFI_AP); WiFi.softAP("RobotS3-Setup"); myIp = WiFi.softAPIP().toString(); }
   server.on("/", HTTP_GET, handleRoot);
@@ -1350,6 +1388,8 @@ void setupWiFiAndServer() {
   server.on("/api/listen", HTTP_POST, handleListen);
   server.on("/api/mode", HTTP_POST, handleMode);
   server.on("/api/token", HTTP_GET, handleToken);
+  server.on("/api/sensing", HTTP_GET, handleSensing);
+  server.on("/api/sense", HTTP_POST, handleSense);
   server.on("/api/ota", HTTP_POST, handleOta);
   server.begin();
   webSocket.begin();
@@ -1378,6 +1418,9 @@ void loop() {
     String st = statusJson();
     for (int i = 0; i < 8; i++) if (wsAuthed[i]) webSocket.sendTXT(i, st);
   }
+  bool csiMoving = gait.active || motion.active || seqActive || poseAnim.active || partyActive || nb.active || otaBusy || otaPending || (demoMode && !relaxed);
+  csiSenseSetBusy(csiMoving);
+  csiSenseLoop();
   if (WiFi.status() == WL_CONNECTED) { if (wifiUpSince == 0) wifiUpSince = millis(); } else wifiUpSince = 0;
   if (gait.stream && gait.active && now - lastStreamMs > 350) { gait.stopping = true; gait.ampTarget = 0.0f; }
   if (nb.active) neutralUpdate(dt);
