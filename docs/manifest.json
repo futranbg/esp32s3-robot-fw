@@ -1,6 +1,6 @@
 {
-  "name": "Robot ESP32-S3 — fw1.0.6 embedded 11 min-loop library + /api/play sequences + relax-after-motion fix",
-  "version": "1.0.6",
+  "name": "Robot ESP32-S3 — fw1.0.7 WebSocket push + token auth + embedded 11-motion library",
+  "version": "1.0.7",
   "new_install_prompt_erase": false,
   "builds": [
     {

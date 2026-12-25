@@ -1,4 +1,4 @@
-// Robot ESP32-S3 fw1.0.6 (constant-speed motion engine + 11 embedded min-loop lib + /api/play sequence + 19 faces + IP hidden 60s + relax center) — gait onboard + stream RC + remote web + OLED
+// Robot ESP32-S3 fw1.0.7 (fw1.0.6 + WebSocket port 81 + token auth: status push 4Hz, WS control play/motion/stop, HTTP Basic fallback) — gait onboard + stream RC + remote web + OLED
 // Servo: [0] hong PHAI (1850=mo truoc), [1] hong TRAI (1150=mo truoc), [2] co chan PHAI (1850=nhon), [3] co chan TRAI (1150=nhon)
 // OLED I2C SDA=16 SCL=17 (SH1106 1.3") ve mat bieu cam: idle chop mat / happy khi di / sleep sau 20s khong lenh / dizzy sau khi xoay / surprised khi stop
 // API: /api/status /api/servo /api/servo-all /api/walk /api/turn /api/pose /api/stop /api/stream {"vx":-1..1,"wz":-1..1} (watchdog 350ms)
@@ -16,6 +16,8 @@
 #include <ESP_I2S.h>
 #include <WiFiClientSecure.h>
 #include <Update.h>
+#include <esp_system.h>
+#include <WebSocketsServer.h>
 #include "motion_lib_generated.h"
 
 const int servoPins[4] = {4, 5, 6, 7};
@@ -32,8 +34,22 @@ U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 #endif
 
 WebServer server(80);
+WebSocketsServer webSocket(81);
+bool wsAuthed[8] = {false};
+int wsAuthCount = 0;
+unsigned long wsLastPushMs = 0;
 String robotPass = "";
-bool needAuth() { if (robotPass.length() == 0) return false; if (server.authenticate("robot", robotPass.c_str())) return false; server.requestAuthentication(); return true; }
+String robotToken = "";
+bool needAuth() {
+  if (robotToken.length() > 0) {
+    String h = server.header("X-Robot-Token");
+    if (h.length() == robotToken.length() && h == robotToken) return false;
+    if (server.hasArg("token") && server.arg("token") == robotToken) return false;
+  }
+  if (robotPass.length() == 0) return false;
+  if (server.authenticate("robot", robotPass.c_str())) return false;
+  server.requestAuthentication(); return true;
+}
 Preferences prefs;
 bool demoMode = true;
 bool staMode = false;
@@ -50,7 +66,7 @@ unsigned long wifiUpSince = 0;
 int manualFace = -1;
 unsigned long manualFaceUntil = 0;
 String modeStr = "idle";
-const char* FW_VERSION = "1.0.6";
+const char* FW_VERSION = "1.0.7";
 const float ASYM_FWD = 0.02f;   // hieu chuan sine-asym: di tien
 const float ASYM_BWD = -0.12f;  // di lui
 const float MOTION_SPEED_US = 800.0f; // us/giay: toc do co dinh khi phat motion JSON (bo qua timestamp)
@@ -743,21 +759,16 @@ void handleLibrary() {
   out += "]}";
   server.send(200, "application/json", out);
 }
-void handlePlay() {
-  if (needAuth()) return;
-  String body = server.arg("plain");
-  JsonDocument doc;
-  if (deserializeJson(doc, body)) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"json\"}"); return; }
-  String seq = doc["seq"] | "";
-  if (seq.length() == 0) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"no seq\"}"); return; }
+bool startSequence(const String& seq, int& segments, String& first, String& err) {
+  if (seq.length() == 0) { err = "no seq"; return false; }
   SeqSeg parsed[SEQ_MAX];
   int count = 0, pos = 0, len = seq.length();
   while (pos < len && count < SEQ_MAX) {
     while (pos < len && (seq.charAt(pos) == ',' || seq.charAt(pos) == ';' || seq.charAt(pos) == ' ' || seq.charAt(pos) == '\t' || seq.charAt(pos) == '\r' || seq.charAt(pos) == '\n')) pos++;
     if (pos >= len) break;
-    int start = pos;
+    int st = pos;
     while (pos < len && seq.charAt(pos) != ',' && seq.charAt(pos) != ';') pos++;
-    String tok = seq.substring(start, pos); tok.trim();
+    String tok = seq.substring(st, pos); tok.trim();
     if (tok.length() == 0) continue;
     int star = tok.indexOf('*'); int at = tok.indexOf('@');
     int nameEnd = tok.length();
@@ -765,21 +776,32 @@ void handlePlay() {
     if (at >= 0 && at < nameEnd) nameEnd = at;
     String name = tok.substring(0, nameEnd); name.trim();
     const BuiltinMotion* bm = findBuiltin(name);
-    if (!bm) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"unknown lib\"}"); return; }
+    if (!bm) { err = "unknown lib"; return false; }
     int loops = 0;
-    if (star >= 0) { int end = (at >= 0 && at > star) ? at : tok.length(); String s = tok.substring(star + 1, end); s.trim(); loops = s.toInt(); }
+    if (star >= 0) { int e = (at >= 0 && at > star) ? at : tok.length(); String ss = tok.substring(star + 1, e); ss.trim(); loops = ss.toInt(); }
     if (loops < 0) loops = 0; if (loops > 100000) loops = 100000;
     float speed = bm->speed;
-    if (at >= 0) { String s = tok.substring(at + 1); s.trim(); float sp = s.toFloat(); if (sp > 0.0f) speed = sp; }
+    if (at >= 0) { String ss = tok.substring(at + 1); ss.trim(); float sp = ss.toFloat(); if (sp > 0.0f) speed = sp; }
     if (speed < 100.0f) speed = 100.0f; if (speed > 3000.0f) speed = 3000.0f;
     parsed[count].bm = bm; parsed[count].loops = loops; parsed[count].speed = speed; parsed[count].asym = bm->asym; count++;
   }
-  if (count == 0) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"empty seq\"}"); return; }
+  if (count == 0) { err = "empty seq"; return false; }
   for (int i = 0; i < count; i++) seqSegs[i] = parsed[i];
   seqLen = count; seqIdx = 0; seqActive = true;
   startSeqSegment();
+  segments = seqLen; first = String(seqSegs[0].bm->id);
+  return true;
+}
+void handlePlay() {
+  if (needAuth()) return;
+  String body = server.arg("plain");
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) { server.send(400, "application/json", "{\"ok\":false,\"err\":\"json\"}"); return; }
+  String seq = doc["seq"] | "";
+  int segs = 0; String first, err;
+  if (!startSequence(seq, segs, first, err)) { String ej = "{\"ok\":false,\"err\":\""; ej += err; ej += "\"}"; server.send(400, "application/json", ej); return; }
   char buf[96];
-  snprintf(buf, sizeof(buf), "{\"ok\":true,\"segments\":%d,\"first\":\"%s\"}", seqLen, seqSegs[0].bm->id);
+  snprintf(buf, sizeof(buf), "{\"ok\":true,\"segments\":%d,\"first\":\"%s\"}", segs, first.c_str());
   server.send(200, "application/json", buf);
 }
 void handleMotion() {
@@ -845,13 +867,69 @@ void handleSave() {
   server.send(200, "text/plain", "Da luu. Khoi dong lai...");
   delay(800); ESP.restart();
 }
-void handleStatus() {
+String statusJson() {
   float v = readBatteryV();
   char buf[560];
   snprintf(buf, sizeof(buf), "{\"ip\":\"%s\",\"sta\":%s,\"demo\":%s,\"mode\":\"%s\",\"gait\":\"%s\",\"motion\":\"%s\",\"servo\":[%d,%d,%d,%d],\"batV\":%.2f,\"batPct\":%d,\"relaxed\":%s,\"otaBusy\":%s,\"fw\":\"%s\"}",
            myIp.c_str(), staMode ? "true" : "false", demoMode ? "true" : "false", modeStr.c_str(), gaitStateStr().c_str(), motion.active ? motion.name.c_str() : "-",
            servoUs[0], servoUs[1], servoUs[2], servoUs[3], v, batteryPct(v), relaxed ? "true" : "false", otaBusy ? "true" : "false", FW_VERSION);
-  server.send(200, "application/json", buf);
+  return String(buf);
+}
+void handleStatus() { server.send(200, "application/json", statusJson()); }
+void handleToken() {
+  if (needAuth()) return;
+  String out = "{\"token\":\""; out += robotToken; out += "\"}";
+  server.send(200, "application/json", out);
+}
+void wsErr(uint8_t num, int id, const char* err) {
+  String out = "{\"ok\":false,\"id\":"; out += String(id); out += ",\"err\":\""; out += err; out += "\"}";
+  webSocket.sendTXT(num, out);
+}
+void wsEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+  if (num >= 8) { if (type == WStype_CONNECTED) webSocket.disconnect(num); return; }
+  if (type == WStype_DISCONNECTED) { if (wsAuthed[num]) { wsAuthed[num] = false; if (wsAuthCount > 0) wsAuthCount--; } return; }
+  if (type == WStype_CONNECTED) {
+    String req; req.reserve(length);
+    for (size_t i = 0; i < length; i++) req += (char)payload[i];
+    int ti = req.indexOf("token="); String tok = "";
+    if (ti >= 0) { int st = ti + 6; int en = req.indexOf('&', st); if (en < 0) en = req.length(); tok = req.substring(st, en); tok.trim(); }
+    if (robotToken.length() == 0 || tok != robotToken) { String msg = "{\"ok\":false,\"err\":\"auth\"}"; webSocket.sendTXT(num, msg); webSocket.disconnect(num); return; }
+    wsAuthed[num] = true; wsAuthCount++;
+    String st = statusJson(); webSocket.sendTXT(num, st);
+    return;
+  }
+  if (type != WStype_TEXT) return;
+  if (!wsAuthed[num]) { wsErr(num, -1, "auth"); webSocket.disconnect(num); return; }
+  JsonDocument doc;
+  if (deserializeJson(doc, payload, length)) { wsErr(num, -1, "json"); return; }
+  int id = doc["id"] | -1;
+  String cmd = doc["cmd"] | "";
+  if (cmd == "status") { String st = statusJson(); webSocket.sendTXT(num, st); return; }
+  if (cmd == "play") {
+    int segs = 0; String first, err;
+    String seq = doc["seq"] | "";
+    if (!startSequence(seq, segs, first, err)) { wsErr(num, id, err.c_str()); return; }
+    String out = "{\"ok\":true,\"id\":"; out += String(id); out += ",\"segments\":"; out += String(segs); out += ",\"first\":\""; out += first; out += "\"}";
+    webSocket.sendTXT(num, out); return;
+  }
+  if (cmd == "motion") {
+    String key = doc["lib"] | "";
+    const BuiltinMotion* bm = findBuiltin(key);
+    if (!bm) { wsErr(num, id, "unknown lib"); return; }
+    int loops = doc["loop"] | 0; if (loops < 0) loops = 0; if (loops > 100000) loops = 100000;
+    float speed = doc["speed"] | bm->speed; float asym = doc["asym"] | bm->asym;
+    seqActive = false; loadBuiltinIntoMotion(bm, loops, speed, asym); startMotionNow();
+    String out = "{\"ok\":true,\"id\":"; out += String(id); out += ",\"lib\":\""; out += String(bm->id); out += "\",\"frames\":"; out += String((int)motion.fr.size()); out += ",\"dur\":"; out += String(motion.dur, 2); out += "}";
+    webSocket.sendTXT(num, out); return;
+  }
+  if (cmd == "stop") {
+    if (otaBusy) { wsErr(num, id, "ota_busy"); return; }
+    seqActive = false; touchCmd(); exprFlash = 1; exprFlashUntil = millis() + 900;
+    const int tg[4] = {1500, 1500, 1500, 1500}; schedulePose(tg);
+    String out = "{\"ok\":true,\"id\":"; out += String(id); out += ",\"stop\":true}";
+    webSocket.sendTXT(num, out); return;
+  }
+  wsErr(num, id, "unknown cmd");
 }
 void handleServo() {
   if (needAuth()) return;
@@ -1239,6 +1317,12 @@ void setupWiFiAndServer() {
   String ssid = prefs.getString("ssid", "");
   String pass = prefs.getString("pass", "");
   robotPass = prefs.getString("rpass", "");
+  robotToken = prefs.getString("rtok", "");
+  if (robotToken.length() < 16) {
+    char tbuf[33];
+    snprintf(tbuf, sizeof(tbuf), "%08lx%08lx%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random(), (unsigned long)esp_random(), (unsigned long)esp_random());
+    robotToken = tbuf; prefs.putString("rtok", robotToken);
+  }
   if (ssid.length() > 0) {
     WiFi.mode(WIFI_STA); WiFi.begin(ssid.c_str(), pass.c_str());
     unsigned long t0 = millis();
@@ -1265,8 +1349,11 @@ void setupWiFiAndServer() {
   server.on("/api/stt", HTTP_POST, handleStt);
   server.on("/api/listen", HTTP_POST, handleListen);
   server.on("/api/mode", HTTP_POST, handleMode);
+  server.on("/api/token", HTTP_GET, handleToken);
   server.on("/api/ota", HTTP_POST, handleOta);
   server.begin();
+  webSocket.begin();
+  webSocket.onEvent(wsEvent);
 }
 void setup() {
   Serial.begin(115200); delay(500);
@@ -1285,6 +1372,12 @@ void loop() {
   float dt = (now - lastMs) / 1000.0f; lastMs = now;
   if (dt < 0) dt = 0; if (dt > 0.1f) dt = 0.1f;
   server.handleClient();
+  webSocket.loop();
+  if (wsAuthCount > 0 && millis() - wsLastPushMs >= 250) {
+    wsLastPushMs = millis();
+    String st = statusJson();
+    for (int i = 0; i < 8; i++) if (wsAuthed[i]) webSocket.sendTXT(i, st);
+  }
   if (WiFi.status() == WL_CONNECTED) { if (wifiUpSince == 0) wifiUpSince = millis(); } else wifiUpSince = 0;
   if (gait.stream && gait.active && now - lastStreamMs > 350) { gait.stopping = true; gait.ampTarget = 0.0f; }
   if (nb.active) neutralUpdate(dt);
